@@ -2,6 +2,11 @@
       (release-name . "Racket 9.3.34 RPM packages R2")
       (artifact-prefix . "rpm")
       (create-release . #t)
+      ;; openEuler build/transaction jobs run in images with the
+      ;; dependencies preinstalled; bump the epoch to rebuild them
+      (dependency-image . "ghcr.io/cutiedeng/rpm-racket-deps")
+      (dependency-image-systems . ("openeuler2203" "openeuler2403"))
+      (dependency-image-epoch . "2026-12")
       (targets . (#hash((id . "el9-x86_64")
                         (rpm-system . "el9")
                         (rpm-release . "2")

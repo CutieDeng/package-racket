@@ -4242,6 +4242,94 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
   ) ; end begin read-rpm-ci-config
 ) ; end define read-rpm-ci-config
 
+;; ---------------------------------------------------------------------------
+;; Dependency images (rpm-ci-config `dependency-image`, optional)
+;;
+;; openEuler mirrors take 2-26 min per job to install the build
+;; dependencies (Fedora and el9 under 2 min), so for the systems listed in
+;; `dependency-image-systems` the workflow builds the base container with
+;; the packages preinstalled and pushes it to `dependency-image` once; the
+;; build and transaction jobs then run in it.  The tag is a hash of the
+;; base image, the package set and `dependency-image-epoch`: a new package
+;; set gets a new image, and changing the epoch rebuilds all of them to
+;; pick up distribution updates.
+
+(define rpm-ci-transaction-packages '("createrepo_c" "findutils" "rpm-build"))
+
+(define (rpm-ci-dependency-image-config config)
+  (begin
+    (define image (hash-ref config 'dependency-image #f))
+    (cond
+      [(not image) #f]
+      [else
+       (unless (and (string? image)
+                    (regexp-match? #px"^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+$" image))
+         (raise-user-error 'rpm-ci-config "~a"
+                           f"dependency-image must be a lowercase image name without a tag: {image}")
+       ) ; end unless image name
+       (define systems (config-required-list 'rpm-ci-config config 'dependency-image-systems))
+       (unless (and (pair? systems) (andmap string? systems))
+         (raise-user-error 'rpm-ci-config "dependency-image-systems must be a non-empty list of strings")
+       ) ; end unless systems
+       (when (member "el9" systems)
+         ;; el9 needs CRB enabled before the install, which the image recipe does not do
+         (raise-user-error 'rpm-ci-config "dependency-image-systems must not include el9")
+       ) ; end when el9
+       (define epoch (config-required-string 'rpm-ci-config config 'dependency-image-epoch))
+       (unless (regexp-match? #px"^[A-Za-z0-9._-]+$" epoch)
+         (raise-user-error 'rpm-ci-config "~a" f"dependency-image-epoch has invalid characters: {epoch}")
+       ) ; end unless epoch
+       (hash 'image image 'systems systems 'epoch epoch)]
+    ) ; end cond image configured
+  ) ; end begin rpm-ci-dependency-image-config
+) ; end define rpm-ci-dependency-image-config
+
+;; packages baked into a target's image: the build set plus what the
+;; transaction job installs, sorted and without duplicates
+(define (rpm-ci-image-packages target)
+  (sort (remove-duplicates (append (hash-ref target 'setup-packages) rpm-ci-transaction-packages))
+        string<?))
+
+(define (rpm-ci-image-ref image-config target)
+  (begin
+    (define key
+      (string-join (list* (hash-ref image-config 'epoch)
+                          (hash-ref target 'container)
+                          (rpm-ci-image-packages target))
+                   "\n"))
+    (define digest (substring (bytes->lower-hex (sha256-bytes (open-input-string key))) 0 16))
+    f"{(hash-ref image-config 'image)}:{(hash-ref target 'rpm-system)}-{(hash-ref target 'rpm-arch)}-{digest}"
+  ) ; end begin rpm-ci-image-ref
+) ; end define rpm-ci-image-ref
+
+;; adds 'image (an image reference, or #f to run in the base container)
+(define (rpm-ci-attach-images image-config targets)
+  (for/list ([target (in-list targets)])
+    (hash-set target 'image
+              (and image-config
+                   (member (hash-ref target 'rpm-system) (hash-ref image-config 'systems))
+                   (rpm-ci-image-ref image-config target)))
+  ) ; end for/list target
+) ; end define rpm-ci-attach-images
+
+(define (rpm-ci-target-container target)
+  (or (hash-ref target 'image #f) (hash-ref target 'container)))
+
+;; one row per image; the base-target list has one entry per system/arch
+(define (rpm-ci-dependency-image-matrix-lines base-targets)
+  (apply
+   string-append
+   (for/list ([target (in-list base-targets)]
+              #:when (hash-ref target 'image #f))
+     f"          - image: {(yaml-single-quote (hash-ref target 'image))}
+            base: {(yaml-single-quote (hash-ref target 'container))}
+            runner: {(yaml-single-quote (hash-ref target 'runner))}
+            packages: {(yaml-single-quote (string-join (rpm-ci-image-packages target) " "))}
+"
+   ) ; end for/list image target
+  ) ; end apply image matrix lines
+) ; end define rpm-ci-dependency-image-matrix-lines
+
 (define (rpm-ci-matrix-lines artifact-prefix targets)
   (apply
    string-append
@@ -4255,7 +4343,8 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             cache_mode: {(yaml-single-quote (hash-ref target 'cache-mode))}
             package_name: {(yaml-single-quote (hash-ref target 'package-name))}
             runner: {(yaml-single-quote (hash-ref target 'runner))}
-            container: {(yaml-single-quote (hash-ref target 'container))}
+            container: {(yaml-single-quote (rpm-ci-target-container target))}
+            ghcr: {(if (hash-ref target 'image #f) "true" "false")}
             jobs: {(number->string (hash-ref target 'jobs))}
             artifact_name: {(yaml-single-quote (rpm-ci-target-artifact-name artifact-prefix target))}
             setup_packages: {(yaml-single-quote packages)}
@@ -4273,7 +4362,8 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             rpm_release: {(yaml-single-quote (hash-ref target 'rpm-release))}
             rpm_arch: {(yaml-single-quote (hash-ref target 'rpm-arch))}
             runner: {(yaml-single-quote (hash-ref target 'runner))}
-            container: {(yaml-single-quote (hash-ref target 'container))}
+            container: {(yaml-single-quote (rpm-ci-target-container target))}
+            ghcr: {(if (hash-ref target 'image #f) "true" "false")}
 "
    ) ; end for/list transaction target
   ) ; end apply transaction matrix lines
@@ -4281,8 +4371,68 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
 
 (define (rpm-ci-workflow-content c config)
   (begin
-    (define base-targets (rpm-ci-normalized-targets config))
-    (define targets (rpm-ci-targets-with-cache-modes c base-targets))
+    (define image-config (rpm-ci-dependency-image-config config))
+    (define plain-base-targets (rpm-ci-normalized-targets config))
+    (define base-targets (rpm-ci-attach-images image-config plain-base-targets))
+    (define targets
+      (rpm-ci-attach-images image-config (rpm-ci-targets-with-cache-modes c plain-base-targets)))
+    (define images? (for/or ([target (in-list base-targets)]) (and (hash-ref target 'image #f) #t)))
+    (define image-matrix-image "${{ matrix.image }}")
+    (define image-matrix-base "${{ matrix.base }}")
+    (define image-matrix-runner "${{ matrix.runner }}")
+    (define image-matrix-packages "${{ matrix.packages }}")
+    (define github-actor "${{ github.actor }}")
+    (define registry-token "${{ secrets.GITHUB_TOKEN }}")
+    ;; container jobs log in to ghcr only for rows whose image is there;
+    ;; empty credentials make the runner skip the login (Docker Hub rows)
+    (define container-credentials
+      (if images?
+          "      credentials:
+        username: ${{ matrix.ghcr && github.actor || '' }}
+        password: ${{ matrix.ghcr && secrets.GITHUB_TOKEN || '' }}
+"
+          ""))
+    (define packages-read (if images? "      packages: read\n" ""))
+    (define build-needs (if images? "    needs: dependency-images\n" ""))
+    (define dependency-images-job
+      (if images?
+          f"  dependency-images:
+    name: image {image-matrix-base} {image-matrix-runner}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+{(rpm-ci-dependency-image-matrix-lines base-targets)}    runs-on: {image-matrix-runner}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Build and push the dependency image unless it exists
+        shell: bash
+        env:
+          IMAGE: {image-matrix-image}
+          BASE: {image-matrix-base}
+          PACKAGES: {image-matrix-packages}
+          REGISTRY_USER: {github-actor}
+          REGISTRY_TOKEN: {registry-token}
+        run: |
+          set -euo pipefail
+          registry=\"${{IMAGE%%/*}}\"
+          printf '%s' \"$REGISTRY_TOKEN\" | docker login \"$registry\" -u \"$REGISTRY_USER\" --password-stdin
+          if docker manifest inspect \"$IMAGE\" >/dev/null 2>&1; then
+            echo \"$IMAGE already exists\"
+            exit 0
+          fi
+          printf '%s\\n' \\
+            \"FROM $BASE\" \\
+            'ARG PACKAGES' \\
+            'RUN set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; for attempt in 1 2 3; do if $pm -y install $PACKAGES; then break; fi; if [ \"$attempt\" = 3 ]; then exit 1; fi; $pm clean all; sleep $((attempt * 15)); done; $pm clean all' \\
+            > Dockerfile
+          docker build --build-arg PACKAGES=\"$PACKAGES\" -t \"$IMAGE\" - < Dockerfile
+          docker push \"$IMAGE\"
+
+"
+          ""))
     (define artifact-prefix
       (assert-rpm-ci-artifact-prefix (config-required-string 'rpm-ci-config config 'artifact-prefix)))
     (define release-tag
@@ -4330,19 +4480,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-rpm:
+{dependency-images-job}  build-rpm:
     name: build {matrix-system} {matrix-arch} {matrix-cache-mode}
     strategy:
       fail-fast: false
       matrix:
         include:
 {(rpm-ci-matrix-lines artifact-prefix targets)}    runs-on: {matrix-runner}
-    container:
+{build-needs}    container:
       image: {matrix-container}
       options: --user root
-    permissions:
+{container-credentials}    permissions:
       contents: read
-    steps:
+{packages-read}    steps:
       - name: Checkout rpm-racket
         uses: actions/checkout@v6
 
@@ -4394,6 +4544,10 @@ jobs:
           set -euo pipefail
           packages=\"{matrix-setup-packages}\"
           [ -n \"$packages\" ] || {{ echo 'matrix setup_packages is empty'; exit 1; }}
+          if rpm -q --whatprovides $packages >/dev/null 2>&1; then
+            echo 'build dependencies are preinstalled in the container image'
+            exit 0
+          fi
           if command -v dnf >/dev/null 2>&1; then
             pm=dnf
           elif command -v yum >/dev/null 2>&1; then
@@ -4544,10 +4698,10 @@ jobs:
     container:
       image: {matrix-container}
       options: --user root
-    permissions:
+{container-credentials}    permissions:
       actions: read
       contents: read
-    steps:
+{packages-read}    steps:
       - name: Download both cache modes
         uses: actions/download-artifact@v6
         with:
@@ -4567,7 +4721,11 @@ jobs:
             echo 'dnf or yum is required for RPM transaction tests'
             exit 1
           fi
-          $pm -y install createrepo_c findutils rpm-build
+          if rpm -q --whatprovides {(string-join rpm-ci-transaction-packages " ")} >/dev/null 2>&1; then
+            echo 'transaction dependencies are preinstalled in the container image'
+          else
+            $pm -y install {(string-join rpm-ci-transaction-packages " ")}
+          fi
 
       - name: Verify install upgrade downgrade reinstall and erase
         shell: bash
@@ -12620,6 +12778,66 @@ end
   ;; style`, whose cops change with Homebrew (7.0.21 added SingleUseMethod
   ;; and SimpleInterpolation and failed the release-9.3.34 bottles). Runs
   ;; only where brew is installed; set PACKAGE_RACKET_SKIP_BREW_STYLE to skip.
+  (test-case "rpm-ci runs listed systems in dependency images"
+    (define (target id system arch runner container packages)
+      (hash 'id id 'rpm-system system 'rpm-release "1" 'rpm-arch arch 'runner runner
+            'container container 'jobs 2 'setup-packages packages))
+    (define base-config
+      (hash 'release-tag "release-9.3.34-r1"
+            'release-name "Racket 9.3.34 RPM packages R1"
+            'artifact-prefix "rpm"
+            'create-release #t
+            'targets (list (target "fc44-x86_64" "fc44" "x86_64" "ubuntu-24.04" "fedora:44"
+                                   '("gcc" "make" "rpm-build"))
+                           (target "openeuler2403-aarch64" "openeuler2403" "aarch64"
+                                   "ubuntu-24.04-arm" "openeuler/openeuler:24.03-lts"
+                                   '("gcc" "make" "rpm-build")))))
+    (define image-config
+      (hash-set* base-config
+                 'dependency-image "ghcr.io/cutiedeng/rpm-racket-deps"
+                 'dependency-image-systems '("openeuler2403")
+                 'dependency-image-epoch "2026-12"))
+    ;; off unless configured: no image job, no registry login
+    (define plain (rpm-ci-workflow-content (test-cfg) base-config))
+    (check-false (string-contains? plain "dependency-images:"))
+    (check-false (string-contains? plain "credentials:"))
+    (check-false (string-contains? plain "packages: read"))
+    (define with (rpm-ci-workflow-content (test-cfg) image-config))
+    (define ref
+      (rpm-ci-image-ref (rpm-ci-dependency-image-config image-config)
+                        (list-ref (hash-ref image-config 'targets) 1)))
+    (check-regexp-match #px"^ghcr\\.io/cutiedeng/rpm-racket-deps:openeuler2403-aarch64-[0-9a-f]{16}$" ref)
+    (check-true (string-contains? with "  dependency-images:\n"))
+    (check-true (string-contains? with "    needs: dependency-images\n"))
+    (check-true (string-contains? with "      packages: write\n"))
+    (check-true (string-contains? with "username: ${{ matrix.ghcr && github.actor || '' }}"))
+    ;; the build and transaction rows of the listed system use the image,
+    ;; the image row records its base; fedora keeps its base container
+    (check-equal? (length (regexp-match* (regexp-quote f"container: '{ref}'") with)) 3)
+    (check-true (string-contains? with f"- image: '{ref}'\n            base: 'openeuler/openeuler:24.03-lts'"))
+    (check-true (string-contains? with "container: 'fedora:44'\n            ghcr: false"))
+    ;; the image carries the transaction packages too
+    (check-true (string-contains? with "packages: 'createrepo_c findutils gcc make rpm-build'"))
+    ;; the tag follows the package set and the epoch
+    (define (ref-of config)
+      (rpm-ci-image-ref (rpm-ci-dependency-image-config config)
+                        (list-ref (hash-ref config 'targets) 1)))
+    (check-not-equal? ref (ref-of (hash-set image-config 'dependency-image-epoch "2027-01")))
+    (check-not-equal?
+     ref
+     (ref-of (hash-set image-config 'targets
+                       (list (car (hash-ref image-config 'targets))
+                             (hash-set (list-ref (hash-ref image-config 'targets) 1)
+                                       'setup-packages '("gcc" "make" "perl" "rpm-build"))))))
+    (check-exn #rx"must not include el9"
+               (lambda ()
+                 (rpm-ci-dependency-image-config
+                  (hash-set image-config 'dependency-image-systems '("el9")))))
+    (check-exn #rx"lowercase image name without a tag"
+               (lambda ()
+                 (rpm-ci-dependency-image-config
+                  (hash-set image-config 'dependency-image "ghcr.io/CutieDeng/deps:latest")))))
+
   (test-case "publishing jobs must each be gated to refs/heads/main"
     (define (workflow publish-if deploy-if)
       (string-append
