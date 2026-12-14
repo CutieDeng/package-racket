@@ -1682,11 +1682,16 @@ Options:
   --prefix PATH          Install prefix inside the package. Defaults to generated /usr.
   --deb-arch ARCH        amd64, x86_64, x64, arm64, or aarch64.
   --jobs N               Parallel jobs passed to make.
+  --reuse-build          Package from the source tree an earlier run left in
+                         the same --work-dir: keeps the compiled tree, so
+                         configure and make find their outputs; only the
+                         install root is rebuilt.
   --dry-run              Print checks and commands without writing outputs.
 USAGE
 }}
 
 DRY_RUN=0
+REUSE_BUILD=0
 SOURCE_ARCHIVE=
 SOURCE_URL=\"$DEFAULT_SOURCE_URL\"
 SOURCE_URL_EXPLICIT=0
@@ -1711,6 +1716,7 @@ while [ $# -gt 0 ]; do
     --prefix) [ $# -ge 2 ] || usage_error \"missing value for --prefix\"; PREFIX=\"$2\"; shift 2 ;;
     --deb-arch) [ $# -ge 2 ] || usage_error \"missing value for --deb-arch\"; DEB_ARCH=\"$2\"; shift 2 ;;
     --jobs) [ $# -ge 2 ] || usage_error \"missing value for --jobs\"; JOBS=\"$2\"; shift 2 ;;
+    --reuse-build) REUSE_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help) usage; exit 0 ;;
     *) usage_error \"unknown option: $1\" ;;
@@ -1755,11 +1761,17 @@ printf 'Source archive: %s\\n' \"${{SOURCE_ARCHIVE:-$SOURCE_URL}}\"
 printf 'DEB output: %s\\n' \"$ARTIFACT_DIR/$DEB_NAME\"
 
 if [ \"$DRY_RUN\" = 0 ]; then
-  reset_output_dir 0 \"$SOURCE_WORK\"
-  reset_output_dir 0 \"$EXTRACT_ROOT\"
+  if [ \"$REUSE_BUILD\" = 1 ]; then
+    [ -d \"$EXTRACT_ROOT\" ] || usage_error \"--reuse-build needs the source tree of an earlier build in $WORK_DIR\"
+  else
+    reset_output_dir 0 \"$SOURCE_WORK\"
+    reset_output_dir 0 \"$EXTRACT_ROOT\"
+  fi
   reset_output_dir 0 \"$STAGE_ROOT\"
 fi
-prepare_source_archive \"$DRY_RUN\" \"$SOURCE_ARCHIVE\" \"$SOURCE_URL\" \"$SOURCE_PATH\"
+if [ \"$REUSE_BUILD\" = 0 ]; then
+  prepare_source_archive \"$DRY_RUN\" \"$SOURCE_ARCHIVE\" \"$SOURCE_URL\" \"$SOURCE_PATH\"
+fi
 
 if [ \"$DRY_RUN\" = 1 ]; then
   printf 'Would extract source archive into: %s\\n' \"$EXTRACT_ROOT\"
@@ -1770,7 +1782,9 @@ if [ \"$DRY_RUN\" = 1 ]; then
   exit 0
 fi
 
-tar -xzf \"$SOURCE_PATH\" -C \"$EXTRACT_ROOT\"
+if [ \"$REUSE_BUILD\" = 0 ]; then
+  tar -xzf \"$SOURCE_PATH\" -C \"$EXTRACT_ROOT\"
+fi
 mapfile -t source_dirs < <(find \"$EXTRACT_ROOT\" -mindepth 1 -maxdepth 1 -type d | sort)
 if [ \"${{#source_dirs[@]}}\" -ne 1 ]; then
   printf 'Expected exactly one extracted source directory, got %s\\n' \"${{#source_dirs[@]}}\" >&2
@@ -1779,7 +1793,8 @@ if [ \"${{#source_dirs[@]}}\" -ne 1 ]; then
 fi
 SOURCE_DIR=\"${{source_dirs[0]}}\"
 
-sed -i 's|))$|) (default-scope . \"installation\") (compiled-file-cache-roots . (user system)) (compiled-file-system-cache-root . \"/var/cache/racket/compiled\"))|' \"$SOURCE_DIR/etc/config.rktd\"
+# a second build on the same tree (--reuse-build) must not append the keys again
+grep -q compiled-file-system-cache-root \"$SOURCE_DIR/etc/config.rktd\" || sed -i 's|))$|) (default-scope . \"installation\") (compiled-file-cache-roots . (user system)) (compiled-file-system-cache-root . \"/var/cache/racket/compiled\"))|' \"$SOURCE_DIR/etc/config.rktd\"
 # /etc/racket is not under the install prefix, so the bundled self catalog
 # needs an absolute path here (the source tree ships a brew-layout relative one)
 sed -i 's|\"../../share/racket/self-catalog\"|\"'\"$PREFIX\"'/share/racket/self-catalog\"|' \"$SOURCE_DIR/etc/config.rktd\"
@@ -2310,7 +2325,9 @@ fi
 %setup -q -n racket-{(cfg-source-version c)}
 
 %build
-sed -i 's|))$|) (default-scope . \"installation\") (compiled-file-cache-roots . (user system \"%{{immutable_cache_root}}\")) (compiled-file-system-cache-root . \"%{{dynamic_cache_root}}\"))|' etc/config.rktd
+# a second %build on the same tree (build-rpm.sh --reuse-build) must not
+# append the keys again
+grep -q compiled-file-system-cache-root etc/config.rktd || sed -i 's|))$|) (default-scope . \"installation\") (compiled-file-cache-roots . (user system \"%{{immutable_cache_root}}\")) (compiled-file-system-cache-root . \"%{{dynamic_cache_root}}\"))|' etc/config.rktd
 sed -i 's|\"../../share/racket/self-catalog\"|\"%{{package_prefix}}/share/racket/self-catalog\"|' etc/config.rktd
 grep -F '%{{package_prefix}}/share/racket/self-catalog' etc/config.rktd >/dev/null
 cd src
@@ -3465,6 +3482,10 @@ Options:
   --rpm-arch ARCH        x86_64, amd64, x64, aarch64, or arm64.
   --jobs N               Parallel jobs passed to rpmbuild through _smp_mflags.
   --rpmbuild-arg ARG     Extra rpmbuild argument. May be repeated.
+  --reuse-build          Build on the tree an earlier run left in the same
+                         --work-dir (that run passes --rpmbuild-arg --noclean):
+                         keeps the rpmbuild tree and skips %prep, so %build
+                         finds the compiled sources.
   --dry-run              Print checks and commands without writing outputs.
 USAGE
 }}
@@ -3482,6 +3503,7 @@ JOBS=1
 PREFIX=\"$DEFAULT_PREFIX\"
 CACHE_MODE=\"$DEFAULT_CACHE_MODE\"
 RPMBUILD_ARGS=()
+REUSE_BUILD=0
 
 while [ $# -gt 0 ]; do
   case \"$1\" in
@@ -3496,6 +3518,7 @@ while [ $# -gt 0 ]; do
     --rpm-arch) [ $# -ge 2 ] || usage_error \"missing value for --rpm-arch\"; RPM_ARCH=\"$2\"; shift 2 ;;
     --jobs) [ $# -ge 2 ] || usage_error \"missing value for --jobs\"; JOBS=\"$2\"; shift 2 ;;
     --rpmbuild-arg) [ $# -ge 2 ] || usage_error \"missing value for --rpmbuild-arg\"; RPMBUILD_ARGS+=(\"$2\"); shift 2 ;;
+    --reuse-build) REUSE_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help) usage; exit 0 ;;
     *) usage_error \"unknown option: $1\" ;;
@@ -3542,11 +3565,22 @@ printf 'RPM package name: %s\\n' \"$RPM_PACKAGE_NAME\"
 printf 'Source archive: %s\\n' \"${{SOURCE_ARCHIVE:-$SOURCE_URL}}\"
 printf 'RPM output: %s\\n' \"$ARTIFACT_DIR/$RPM_NAME\"
 
-prepare_rpmbuild_tree \"$DRY_RUN\" \"$RPMBUILD_ROOT\"
+if [ \"$REUSE_BUILD\" = 1 ]; then
+  if [ \"$DRY_RUN\" = 0 ]; then
+    [ -d \"$RPMBUILD_ROOT/BUILD\" ] || usage_error \"--reuse-build needs the rpmbuild tree of an earlier build in $WORK_DIR\"
+    # %prep, which checks the archive digest, ran in the earlier build
+    require_nonempty_file \"$SOURCE_PATH\"
+  fi
+  RPMBUILD_ARGS+=(--noprep)
+else
+  prepare_rpmbuild_tree \"$DRY_RUN\" \"$RPMBUILD_ROOT\"
+fi
 if [ \"$DRY_RUN\" = 0 ]; then
   materialize_spec \"$REPO_ROOT/SPECS/$SOURCE_SPEC_NAME\" \"$SPEC_PATH\" \"$CACHE_MODE\" \"$RPM_RELEASE\" \"$RPM_SYSTEM\" \"$PREFIX\"
 fi
-prepare_source_archive \"$DRY_RUN\" \"$SOURCE_ARCHIVE\" \"$SOURCE_URL\" \"$SOURCE_PATH\"
+if [ \"$REUSE_BUILD\" = 0 ]; then
+  prepare_source_archive \"$DRY_RUN\" \"$SOURCE_ARCHIVE\" \"$SOURCE_URL\" \"$SOURCE_PATH\"
+fi
 if [ \"${{#RPMBUILD_ARGS[@]}}\" -gt 0 ]; then
   run_cmd \"$DRY_RUN\" rpmbuild -ba --target \"$NORMALIZED_ARCH\" \\
     --define \"_topdir $RPMBUILD_ROOT\" \\
@@ -4353,6 +4387,42 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
   ) ; end apply string-append matrix lines
 ) ; end define rpm-ci-matrix-lines
 
+;; build-rpm matrix: one row per system/arch, naming the artifact of each
+;; cache mode (the per-mode targets supply the package name and artifacts)
+(define (rpm-ci-pair-matrix-lines artifact-prefix base-targets targets)
+  (apply
+   string-append
+   (for/list ([base (in-list base-targets)])
+     (define id (hash-ref base 'id))
+     (define modes
+       (for/list ([target (in-list targets)]
+                  #:when (equal? (hash-ref target 'id) f"{id}-{(hash-ref target 'cache-mode)}"))
+         target))
+     (unless (equal? (map (lambda (t) (hash-ref t 'cache-mode)) modes) '("cached" "postinstall"))
+       (raise-user-error 'rpm-ci-config "~a" f"target {id} must expand to the cached and postinstall modes")
+     ) ; end unless both modes
+     (define package-name (hash-ref (car modes) 'package-name))
+     (unless (andmap (lambda (t) (equal? (hash-ref t 'package-name) package-name)) modes)
+       (raise-user-error 'rpm-ci-config "~a" f"target {id}: both cache modes must use one package name")
+     ) ; end unless one package name
+     (define packages (string-join (hash-ref base 'setup-packages) " "))
+     f"          - id: {(yaml-single-quote id)}
+            rpm_system: {(yaml-single-quote (hash-ref base 'rpm-system))}
+            rpm_release: {(yaml-single-quote (hash-ref base 'rpm-release))}
+            rpm_arch: {(yaml-single-quote (hash-ref base 'rpm-arch))}
+            package_name: {(yaml-single-quote package-name)}
+            runner: {(yaml-single-quote (hash-ref base 'runner))}
+            container: {(yaml-single-quote (rpm-ci-target-container base))}
+            ghcr: {(if (hash-ref base 'image #f) "true" "false")}
+            jobs: {(number->string (hash-ref base 'jobs))}
+            artifact_cached: {(yaml-single-quote (rpm-ci-target-artifact-name artifact-prefix (car modes)))}
+            artifact_postinstall: {(yaml-single-quote (rpm-ci-target-artifact-name artifact-prefix (cadr modes)))}
+            setup_packages: {(yaml-single-quote packages)}
+"
+   ) ; end for/list system/arch row
+  ) ; end apply string-append pair matrix lines
+) ; end define rpm-ci-pair-matrix-lines
+
 (define (rpm-ci-transaction-matrix-lines targets)
   (apply
    string-append
@@ -4445,21 +4515,182 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
     (define matrix-system "${{ matrix.rpm_system }}")
     (define matrix-release "${{ matrix.rpm_release }}")
     (define matrix-arch "${{ matrix.rpm_arch }}")
-    (define matrix-cache-mode "${{ matrix.cache_mode }}")
     (define matrix-package-name "${{ matrix.package_name }}")
     (define matrix-runner "${{ matrix.runner }}")
     (define matrix-container "${{ matrix.container }}")
     (define matrix-jobs "${{ matrix.jobs }}")
-    (define matrix-artifact-name "${{ matrix.artifact_name }}")
     (define matrix-setup-packages "${{ matrix.setup_packages }}")
-    (define srpm-rebuild-if
-      "${{ matrix.id == 'el9-x86_64-cached' || matrix.id == 'el9-x86_64-postinstall' }}")
+    (define srpm-rebuild-if "${{ matrix.id == 'el9-x86_64' }}")
     (define token-expr "${{ secrets.GITHUB_TOKEN }}")
     (define github-ref "${{ github.ref }}")
     (define github-sha "${{ github.sha }}")
     (define pages-url "${{ steps.deployment.outputs.page_url }}")
     (define rpm-files-count "${#rpm_files[@]}")
     (define rpm-files-array "\"${rpm_files[@]}\"")
+    ;; One job per system/arch builds both variants.  Their %build is the
+    ;; same (./configure + make; they differ in %install and the scriptlets),
+    ;; so the postinstall package is built with --reuse-build on the tree
+    ;; the cached build left.  Measured on fedora:44 aarch64: 42 s instead
+    ;; of 225 s, payload equal to a fresh build up to the files that differ
+    ;; between any two fresh builds.
+    (define (mode-smoke-and-upload mode)
+      f"      - name: Install and uninstall smoke test ({mode})
+        shell: bash
+        env:
+          PACKAGE_NAME: {matrix-package-name}
+          PACKAGE_VERSION: {(yaml-single-quote (cfg-source-version c))}
+          CACHE_MODE: {mode}
+        run: |
+          set -euo pipefail
+          mapfile -t rpm_files < <(find \"$GITHUB_WORKSPACE/artifacts/{mode}\" -maxdepth 1 -name '*.rpm' ! -name '*.src.rpm' -type f | sort)
+          if [ \"{rpm-files-count}\" -ne 1 ]; then
+            printf 'Expected exactly one RPM, got %s\\n' \"{rpm-files-count}\"
+            printf '  %s\\n' {rpm-files-array}
+            exit 1
+          fi
+          if command -v dnf >/dev/null 2>&1; then
+            pm=dnf
+          elif command -v yum >/dev/null 2>&1; then
+            pm=yum
+          else
+            echo 'dnf or yum is required for RPM install smoke test'
+            exit 1
+          fi
+          $pm -y install \"${{rpm_files[0]}}\"
+          rpm -qa | grep -Ei '^(libedit|libedit-devel|editline)' || true
+          immutable_cache_root=\"{(cfg-prefix c)}/lib/racket/$PACKAGE_VERSION/compiled-cache\"
+          dynamic_cache_root=\"/var/cache/racket/$PACKAGE_VERSION/compiled\"
+          if [ \"$CACHE_MODE\" = cached ]; then
+            cache_root=\"$immutable_cache_root\"
+            [ ! -e \"$dynamic_cache_root\" ] || {{ echo \"cached install left a stale dynamic cache: $dynamic_cache_root\"; exit 1; }}
+          else
+            cache_root=\"$dynamic_cache_root\"
+            if find \"$immutable_cache_root\" -path '*/compiled/*.zo' -type f -print -quit 2>/dev/null | grep -q .; then
+              echo \"postinstall payload unexpectedly contains immutable cache files: $immutable_cache_root\"
+              exit 1
+            fi
+          fi
+          cache_count=$(find \"$cache_root\" -path '*/compiled/*.zo' 2>/dev/null | wc -l)
+          [ \"$cache_count\" -gt 0 ] || {{ echo \"selected compiled cache is empty after RPM install: $cache_root\"; exit 1; }}
+          runtime_collects_cache=\"$cache_root{(cfg-prefix c)}/share/racket/collects\"
+          runtime_pkgs_cache=\"$cache_root{(cfg-prefix c)}/share/racket/pkgs\"
+          find \"$runtime_collects_cache\" -path '*/compiled/*.zo' -type f -print -quit | grep -q . \\
+            || {{ echo \"runtime-keyed collects cache is empty after RPM install: $runtime_collects_cache\"; exit 1; }}
+          find \"$runtime_pkgs_cache\" -path '*/compiled/*.zo' -type f -print -quit | grep -q . \\
+            || {{ echo \"runtime-keyed package cache is empty after RPM install: $runtime_pkgs_cache\"; exit 1; }}
+          racket -e '(displayln (version))' | grep -F \"$PACKAGE_VERSION\"
+          racket -e '(displayln f\"rpm-ci-ok\")' | grep -F 'rpm-ci-ok'
+          racket -e '(require readline/readline) (displayln f\"rpm-readline-ok\")' | grep -F 'rpm-readline-ok'
+          racket -e '(require openssl) (unless ssl-available? (error \"openssl collection reports ssl unavailable\")) (void (ssl-make-client-context)) (displayln \"rpm-ssl-ok\")' | grep -F 'rpm-ssl-ok'
+          racket -e '(require openssl/libcrypto openssl/libssl) (when (or libcrypto libssl) (error \"crypto must run on the in-tree rktcrypto engine, not on a loaded OpenSSL\")) (displayln \"rpm-rktcrypto-backend-ok\")' | grep -F 'rpm-rktcrypto-backend-ok'
+          racket -e '(require db/private/pre) (unless (sqlite3-available?) (error \"core sqlite3 support is unavailable: libsqlite3 did not load\")) (displayln \"rpm-sqlite-ok\")' | grep -F 'rpm-sqlite-ok'
+          empty_home=$(mktemp -d)
+          HOME=\"$empty_home\" racket -e '(require racket/list racket/match racket/file) (displayln f\"rpm-empty-home-ok\")' | grep -F 'rpm-empty-home-ok'
+          rm -rf \"$empty_home\"
+          raco pkg show --all >/tmp/raco-pkgs.txt
+          rpm -V \"$PACKAGE_NAME\"
+          rpm -e \"$PACKAGE_NAME\"
+          if rpm -q \"$PACKAGE_NAME\" >/dev/null 2>&1; then
+            echo \"Package still installed after rpm -e: $PACKAGE_NAME\"
+            exit 1
+          fi
+          [ ! -d \"$dynamic_cache_root\" ] || {{ echo 'dynamic compiled cache remains after RPM erase'; exit 1; }}
+          [ ! -d \"$immutable_cache_root\" ] || {{ echo 'immutable compiled cache remains after RPM erase'; exit 1; }}
+
+      - name: Upload RPM artifact ({mode})
+        uses: actions/upload-artifact@v6
+        with:
+          name: {artifact-prefix}-{matrix-id}-{mode}
+          path: artifacts/{mode}/*.rpm
+          if-no-files-found: error
+
+")
+    (define build-steps
+      (string-append
+       f"      - name: Build RPM (cached)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build/{matrix-id}\"
+          mkdir -p \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build\"
+          scripts/build-rpm.sh \\
+            --artifact-dir \"$GITHUB_WORKSPACE/artifacts/cached\" \\
+            --work-dir \"$GITHUB_WORKSPACE/.build/{matrix-id}\" \\
+            --rpm-system \"{matrix-system}\" \\
+            --rpm-release \"{matrix-release}\" \\
+            --rpm-arch \"{matrix-arch}\" \\
+            --prefix {(shell-single-quoted (cfg-prefix c))} \\
+            --jobs \"{matrix-jobs}\" \\
+            --cache-mode cached \\
+            --rpmbuild-arg --noclean
+
+      - name: Build RPM (postinstall, on the cached build tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-rpm.sh \\
+            --artifact-dir \"$GITHUB_WORKSPACE/artifacts/postinstall\" \\
+            --work-dir \"$GITHUB_WORKSPACE/.build/{matrix-id}\" \\
+            --rpm-system \"{matrix-system}\" \\
+            --rpm-release \"{matrix-release}\" \\
+            --rpm-arch \"{matrix-arch}\" \\
+            --prefix {(shell-single-quoted (cfg-prefix c))} \\
+            --jobs \"{matrix-jobs}\" \\
+            --cache-mode postinstall \\
+            --reuse-build
+
+      - name: Rebuild concrete SRPM (cached)
+        if: {srpm-rebuild-if}
+        shell: bash
+        run: |
+          set -euo pipefail
+          srpm=$(find \"$GITHUB_WORKSPACE/.build/{matrix-id}/rpmbuild/SRPMS\" -maxdepth 1 -name '*.cached.*.src.rpm' -type f -print -quit)
+          [ -n \"$srpm\" ] || {{ echo 'matching SRPM was not produced by rpmbuild -ba'; exit 1; }}
+          rebuild_root=\"$GITHUB_WORKSPACE/.build/{matrix-id}/srpm-rebuild\"
+          mkdir -p \"$rebuild_root/BUILD\" \"$rebuild_root/BUILDROOT\" \"$rebuild_root/RPMS\" \"$rebuild_root/SOURCES\" \"$rebuild_root/SPECS\" \"$rebuild_root/SRPMS\"
+          rpmbuild --rebuild --target \"{matrix-arch}\" \\
+            --define \"_topdir $rebuild_root\" \\
+            --define \"_build_id_links none\" \\
+            --define \"_sysconfdir /etc\" \\
+            --define \"_smp_mflags -j{matrix-jobs}\" \\
+            \"$srpm\"
+          rebuilt_rpm=$(find \"$rebuild_root/RPMS\" -name '*.rpm' ! -name '*.src.rpm' -type f -print -quit)
+          [ -n \"$rebuilt_rpm\" ] || {{ echo 'SRPM rebuild did not produce a binary RPM'; exit 1; }}
+          scripts/verify-rpm.sh \\
+            --rpm \"$rebuilt_rpm\" \\
+            --rpm-system \"{matrix-system}\" \\
+            --rpm-release \"{matrix-release}\" \\
+            --rpm-arch \"{matrix-arch}\" \\
+            --cache-mode cached
+
+      # only the cached SRPM is rebuilt (6-10 min); the postinstall SRPM
+      # must carry the same source and a spec that differs only in the
+      # cache-mode lines
+      - name: Compare the postinstall SRPM with the cached one
+        shell: bash
+        run: |
+          set -euo pipefail
+          srpms=\"$GITHUB_WORKSPACE/.build/{matrix-id}/rpmbuild/SRPMS\"
+          check_root=\"$GITHUB_WORKSPACE/.build/{matrix-id}/srpm-compare\"
+          for mode in cached postinstall; do
+            srpm=$(find \"$srpms\" -maxdepth 1 -name \"*.$mode.*.src.rpm\" -type f -print -quit)
+            [ -n \"$srpm\" ] || {{ echo \"no $mode SRPM in $srpms\"; exit 1; }}
+            mkdir -p \"$check_root/$mode\"
+            rpm -i --define \"_topdir $check_root/$mode\" \"$srpm\"
+          done
+          diff -r \"$check_root/cached/SOURCES\" \"$check_root/postinstall/SOURCES\"
+          changed=$(diff \"$check_root/cached/SPECS/\"*.spec \"$check_root/postinstall/SPECS/\"*.spec | grep -E '^[<>]' || true)
+          [ -n \"$changed\" ] || {{ echo 'cached and postinstall SRPM specs are identical'; exit 1; }}
+          unexpected=$(printf '%s\\n' \"$changed\" | grep -vE '^[<>] (%global cache_mode |Release: |Provides: [^ ]+\\(cache-mode-)' || true)
+          if [ -n \"$unexpected\" ]; then
+            printf 'postinstall SRPM spec differs beyond the cache-mode lines:\\n%s\\n' \"$unexpected\"
+            exit 1
+          fi
+          printf '%s\\n' \"$changed\"
+
+"
+       (mode-smoke-and-upload "cached")
+       (mode-smoke-and-upload "postinstall")))
     f"{(generated-rpm-code-notice "#")}name: rpm build and release
 
 on:
@@ -4481,12 +4712,12 @@ concurrency:
 
 jobs:
 {dependency-images-job}  build-rpm:
-    name: build {matrix-system} {matrix-arch} {matrix-cache-mode}
+    name: build {matrix-system} {matrix-arch}
     strategy:
       fail-fast: false
       matrix:
         include:
-{(rpm-ci-matrix-lines artifact-prefix targets)}    runs-on: {matrix-runner}
+{(rpm-ci-pair-matrix-lines artifact-prefix base-targets targets)}    runs-on: {matrix-runner}
 {build-needs}    container:
       image: {matrix-container}
       options: --user root
@@ -4577,117 +4808,7 @@ jobs:
           }}
           install_with_retry $packages
 
-      - name: Build RPM
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build/{matrix-id}\"
-          mkdir -p \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build\"
-          scripts/build-rpm.sh \\
-            --artifact-dir \"$GITHUB_WORKSPACE/artifacts\" \\
-            --work-dir \"$GITHUB_WORKSPACE/.build/{matrix-id}\" \\
-            --rpm-system \"{matrix-system}\" \\
-            --rpm-release \"{matrix-release}\" \\
-            --rpm-arch \"{matrix-arch}\" \\
-            --cache-mode \"{matrix-cache-mode}\" \\
-            --prefix {(shell-single-quoted (cfg-prefix c))} \\
-            --jobs \"{matrix-jobs}\"
-
-      - name: Rebuild concrete SRPM
-        if: {srpm-rebuild-if}
-        shell: bash
-        run: |
-          set -euo pipefail
-          srpm=$(find \"$GITHUB_WORKSPACE/.build/{matrix-id}/rpmbuild/SRPMS\" -maxdepth 1 -name '*.src.rpm' -type f -print -quit)
-          [ -n \"$srpm\" ] || {{ echo 'matching SRPM was not produced by rpmbuild -ba'; exit 1; }}
-          rebuild_root=\"$GITHUB_WORKSPACE/.build/{matrix-id}/srpm-rebuild\"
-          mkdir -p \"$rebuild_root/BUILD\" \"$rebuild_root/BUILDROOT\" \"$rebuild_root/RPMS\" \"$rebuild_root/SOURCES\" \"$rebuild_root/SPECS\" \"$rebuild_root/SRPMS\"
-          rpmbuild --rebuild --target \"{matrix-arch}\" \\
-            --define \"_topdir $rebuild_root\" \\
-            --define \"_build_id_links none\" \\
-            --define \"_sysconfdir /etc\" \\
-            --define \"_smp_mflags -j{matrix-jobs}\" \\
-            \"$srpm\"
-          rebuilt_rpm=$(find \"$rebuild_root/RPMS\" -name '*.rpm' ! -name '*.src.rpm' -type f -print -quit)
-          [ -n \"$rebuilt_rpm\" ] || {{ echo 'SRPM rebuild did not produce a binary RPM'; exit 1; }}
-          scripts/verify-rpm.sh \\
-            --rpm \"$rebuilt_rpm\" \\
-            --rpm-system \"{matrix-system}\" \\
-            --rpm-release \"{matrix-release}\" \\
-            --rpm-arch \"{matrix-arch}\" \\
-            --cache-mode \"{matrix-cache-mode}\"
-
-      - name: Install and uninstall smoke test
-        shell: bash
-        env:
-          PACKAGE_NAME: {matrix-package-name}
-          PACKAGE_VERSION: {(yaml-single-quote (cfg-source-version c))}
-          CACHE_MODE: {matrix-cache-mode}
-        run: |
-          set -euo pipefail
-          mapfile -t rpm_files < <(find \"$GITHUB_WORKSPACE/artifacts\" -maxdepth 1 -name '*.rpm' ! -name '*.src.rpm' -type f | sort)
-          if [ \"{rpm-files-count}\" -ne 1 ]; then
-            printf 'Expected exactly one RPM, got %s\\n' \"{rpm-files-count}\"
-            printf '  %s\\n' {rpm-files-array}
-            exit 1
-          fi
-          if command -v dnf >/dev/null 2>&1; then
-            pm=dnf
-          elif command -v yum >/dev/null 2>&1; then
-            pm=yum
-          else
-            echo 'dnf or yum is required for RPM install smoke test'
-            exit 1
-          fi
-          $pm -y install \"${{rpm_files[0]}}\"
-          rpm -qa | grep -Ei '^(libedit|libedit-devel|editline)' || true
-          immutable_cache_root=\"{(cfg-prefix c)}/lib/racket/$PACKAGE_VERSION/compiled-cache\"
-          dynamic_cache_root=\"/var/cache/racket/$PACKAGE_VERSION/compiled\"
-          if [ \"$CACHE_MODE\" = cached ]; then
-            cache_root=\"$immutable_cache_root\"
-            [ ! -e \"$dynamic_cache_root\" ] || {{ echo \"cached install left a stale dynamic cache: $dynamic_cache_root\"; exit 1; }}
-          else
-            cache_root=\"$dynamic_cache_root\"
-            if find \"$immutable_cache_root\" -path '*/compiled/*.zo' -type f -print -quit 2>/dev/null | grep -q .; then
-              echo \"postinstall payload unexpectedly contains immutable cache files: $immutable_cache_root\"
-              exit 1
-            fi
-          fi
-          cache_count=$(find \"$cache_root\" -path '*/compiled/*.zo' 2>/dev/null | wc -l)
-          [ \"$cache_count\" -gt 0 ] || {{ echo \"selected compiled cache is empty after RPM install: $cache_root\"; exit 1; }}
-          runtime_collects_cache=\"$cache_root{(cfg-prefix c)}/share/racket/collects\"
-          runtime_pkgs_cache=\"$cache_root{(cfg-prefix c)}/share/racket/pkgs\"
-          find \"$runtime_collects_cache\" -path '*/compiled/*.zo' -type f -print -quit | grep -q . \\
-            || {{ echo \"runtime-keyed collects cache is empty after RPM install: $runtime_collects_cache\"; exit 1; }}
-          find \"$runtime_pkgs_cache\" -path '*/compiled/*.zo' -type f -print -quit | grep -q . \\
-            || {{ echo \"runtime-keyed package cache is empty after RPM install: $runtime_pkgs_cache\"; exit 1; }}
-          racket -e '(displayln (version))' | grep -F \"$PACKAGE_VERSION\"
-          racket -e '(displayln f\"rpm-ci-ok\")' | grep -F 'rpm-ci-ok'
-          racket -e '(require readline/readline) (displayln f\"rpm-readline-ok\")' | grep -F 'rpm-readline-ok'
-          racket -e '(require openssl) (unless ssl-available? (error \"openssl collection reports ssl unavailable\")) (void (ssl-make-client-context)) (displayln \"rpm-ssl-ok\")' | grep -F 'rpm-ssl-ok'
-          racket -e '(require openssl/libcrypto openssl/libssl) (when (or libcrypto libssl) (error \"crypto must run on the in-tree rktcrypto engine, not on a loaded OpenSSL\")) (displayln \"rpm-rktcrypto-backend-ok\")' | grep -F 'rpm-rktcrypto-backend-ok'
-          racket -e '(require db/private/pre) (unless (sqlite3-available?) (error \"core sqlite3 support is unavailable: libsqlite3 did not load\")) (displayln \"rpm-sqlite-ok\")' | grep -F 'rpm-sqlite-ok'
-          empty_home=$(mktemp -d)
-          HOME=\"$empty_home\" racket -e '(require racket/list racket/match racket/file) (displayln f\"rpm-empty-home-ok\")' | grep -F 'rpm-empty-home-ok'
-          rm -rf \"$empty_home\"
-          raco pkg show --all >/tmp/raco-pkgs.txt
-          rpm -V \"$PACKAGE_NAME\"
-          rpm -e \"$PACKAGE_NAME\"
-          if rpm -q \"$PACKAGE_NAME\" >/dev/null 2>&1; then
-            echo \"Package still installed after rpm -e: $PACKAGE_NAME\"
-            exit 1
-          fi
-          [ ! -d \"$dynamic_cache_root\" ] || {{ echo 'dynamic compiled cache remains after RPM erase'; exit 1; }}
-          [ ! -d \"$immutable_cache_root\" ] || {{ echo 'immutable compiled cache remains after RPM erase'; exit 1; }}
-
-      - name: Upload RPM artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: {matrix-artifact-name}
-          path: artifacts/*.rpm
-          if-no-files-found: error
-
-  test-rpm-transactions:
+{build-steps}  test-rpm-transactions:
     name: transactions {matrix-system} {matrix-arch}
     needs: build-rpm
     strategy:
@@ -5081,9 +5202,11 @@ jobs:
                                  "Rebuild concrete SRPM"
                                  "rpmbuild --rebuild"
                                  "matching SRPM was not produced by rpmbuild -ba"
-                                 "cache_mode:"
+                                 "--reuse-build"
+                                 "Compare the postinstall SRPM with the cached one"
                                  "package_name:"
-                                 "--cache-mode \"${{ matrix.cache_mode }}\""
+                                 "--cache-mode cached"
+                                 "--cache-mode postinstall"
                                  "actions/checkout@v6"
                                  "actions/upload-artifact@v6"
                                  "actions/download-artifact@v6"
@@ -5394,6 +5517,44 @@ jobs:
   ) ; end apply string-append matrix lines
 ) ; end define deb-ci-matrix-lines
 
+;; build-deb matrix: one row per system/arch, naming the artifact of each
+;; cache mode
+(define (deb-ci-pair-matrix-lines artifact-prefix base-targets targets)
+  (apply
+   string-append
+   (for/list ([base (in-list base-targets)])
+     (define id (hash-ref base 'id))
+     (define modes
+       (for/list ([target (in-list targets)]
+                  #:when (equal? (hash-ref target 'id) f"{id}-{(hash-ref target 'cache-mode)}"))
+         target))
+     (unless (equal? (sort (map (lambda (t) (hash-ref t 'cache-mode)) modes) string<?)
+                     '("cached" "postinstall"))
+       (raise-user-error 'deb-ci-config "~a" f"target {id} must expand to the cached and postinstall modes")
+     ) ; end unless both modes
+     (define (mode-target mode)
+       (findf (lambda (t) (equal? (hash-ref t 'cache-mode) mode)) modes))
+     (define package-name (hash-ref (car modes) 'package-name))
+     (unless (andmap (lambda (t) (equal? (hash-ref t 'package-name) package-name)) modes)
+       (raise-user-error 'deb-ci-config "~a" f"target {id}: both cache modes must use one package name")
+     ) ; end unless one package name
+     (define packages (string-join (hash-ref base 'setup-packages) " "))
+     f"          - id: {(yaml-single-quote id)}
+            deb_system: {(yaml-single-quote (hash-ref base 'deb-system))}
+            deb_release: {(yaml-single-quote (hash-ref base 'deb-release))}
+            deb_arch: {(yaml-single-quote (hash-ref base 'deb-arch))}
+            package_name: {(yaml-single-quote package-name)}
+            runner: {(yaml-single-quote (hash-ref base 'runner))}
+            container: {(yaml-single-quote (hash-ref base 'container))}
+            jobs: {(number->string (hash-ref base 'jobs))}
+            artifact_cached: {(yaml-single-quote (deb-ci-target-artifact-name artifact-prefix (mode-target "cached")))}
+            artifact_postinstall: {(yaml-single-quote (deb-ci-target-artifact-name artifact-prefix (mode-target "postinstall")))}
+            setup_packages: {(yaml-single-quote packages)}
+"
+   ) ; end for/list system/arch row
+  ) ; end apply string-append pair matrix lines
+) ; end define deb-ci-pair-matrix-lines
+
 (define (deb-ci-workflow-content c config)
   (begin
     (define base-targets (deb-ci-normalized-targets config))
@@ -5409,82 +5570,20 @@ jobs:
     (define matrix-system "${{ matrix.deb_system }}")
     (define matrix-release "${{ matrix.deb_release }}")
     (define matrix-arch "${{ matrix.deb_arch }}")
-    (define matrix-cache-mode "${{ matrix.cache_mode }}")
     (define matrix-package-name "${{ matrix.package_name }}")
     (define matrix-runner "${{ matrix.runner }}")
     (define matrix-container "${{ matrix.container }}")
     (define matrix-jobs "${{ matrix.jobs }}")
     (define matrix-id "${{ matrix.id }}")
-    (define matrix-artifact-name "${{ matrix.artifact_name }}")
     (define matrix-setup-packages "${{ matrix.setup_packages }}")
     (define token-expr "${{ secrets.GITHUB_TOKEN }}")
     (define deb-files-count "${#deb_files[@]}")
     (define deb-files-array "\"${deb_files[@]}\"")
-    f"{(generated-deb-code-notice "#")}name: deb build and release
-
-on:
-  push:
-    branches:
-      - main
-      - rc
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  build-deb:
-    name: build {matrix-system} {matrix-arch} {matrix-cache-mode}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-{(deb-ci-matrix-lines artifact-prefix targets)}    runs-on: {matrix-runner}
-    container:
-      image: {matrix-container}
-      options: --user root
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout deb-racket
-        uses: actions/checkout@v6
-
-      - name: Check generated repository layout
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -x scripts/build-deb.sh
-          test -x scripts/verify-deb.sh
-          test -f SOURCES/.gitkeep
-
-      - name: Install Debian build dependencies
-        shell: bash
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          set -euo pipefail
-          packages=\"{matrix-setup-packages}\"
-          [ -n \"$packages\" ] || {{ echo 'matrix setup_packages is empty'; exit 1; }}
-          apt-get update
-          apt-get install -y --no-install-recommends $packages
-
-      - name: Build DEB
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build/{matrix-id}\"
-          mkdir -p \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build\"
-          scripts/build-deb.sh \\
-            --artifact-dir \"$GITHUB_WORKSPACE/artifacts\" \\
-            --work-dir \"$GITHUB_WORKSPACE/.build/{matrix-id}\" \\
-            --deb-system \"{matrix-system}\" \\
-            --deb-release \"{matrix-release}\" \\
-            --deb-arch \"{matrix-arch}\" \\
-            --cache-mode \"{matrix-cache-mode}\" \\
-            --prefix {(shell-single-quoted (cfg-prefix c))} \\
-            --jobs \"{matrix-jobs}\"
-
-      - name: Install and uninstall smoke test
+    ;; One job per system/arch builds both variants: the postinstall
+    ;; package is made with --reuse-build from the tree the cached build
+    ;; compiled (configure + make are the same for both).
+    (define (mode-smoke-and-upload mode)
+      f"      - name: Install and uninstall smoke test ({mode})
         shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -5493,7 +5592,7 @@ jobs:
         run: |
           set -euo pipefail
           smoke_step() {{ printf 'DEB smoke: %s\\n' \"$1\"; }}
-          mapfile -t deb_files < <(find \"$GITHUB_WORKSPACE/artifacts\" -maxdepth 1 -name '*.deb' -type f | sort)
+          mapfile -t deb_files < <(find \"$GITHUB_WORKSPACE/artifacts/{mode}\" -maxdepth 1 -name '*.deb' -type f | sort)
           if [ \"{deb-files-count}\" -ne 1 ]; then
             printf 'Expected exactly one DEB, got %s\\n' \"{deb-files-count}\"
             printf '  %s\\n' {deb-files-array}
@@ -5537,14 +5636,99 @@ jobs:
           smoke_step 'system compiled cache removed after purge'
           [ ! -d /var/cache/racket/compiled ] || {{ echo 'system compiled cache remains after DEB purge'; find /var/cache/racket/compiled -maxdepth 5 -print; exit 1; }}
 
-      - name: Upload DEB artifact
+      - name: Upload DEB artifact ({mode})
         uses: actions/upload-artifact@v6
         with:
-          name: {matrix-artifact-name}
-          path: artifacts/*.deb
+          name: {artifact-prefix}-{matrix-id}-{mode}
+          path: artifacts/{mode}/*.deb
           if-no-files-found: error
 
-  publish-deb:
+")
+    (define build-steps
+      (string-append
+       f"      - name: Build DEB (cached)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build/{matrix-id}\"
+          mkdir -p \"$GITHUB_WORKSPACE/artifacts\" \"$GITHUB_WORKSPACE/.build\"
+          scripts/build-deb.sh \\
+            --artifact-dir \"$GITHUB_WORKSPACE/artifacts/cached\" \\
+            --work-dir \"$GITHUB_WORKSPACE/.build/{matrix-id}\" \\
+            --deb-system \"{matrix-system}\" \\
+            --deb-release \"{matrix-release}\" \\
+            --deb-arch \"{matrix-arch}\" \\
+            --prefix {(shell-single-quoted (cfg-prefix c))} \\
+            --jobs \"{matrix-jobs}\" \\
+            --cache-mode cached
+
+      - name: Build DEB (postinstall, on the cached build tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build-deb.sh \\
+            --artifact-dir \"$GITHUB_WORKSPACE/artifacts/postinstall\" \\
+            --work-dir \"$GITHUB_WORKSPACE/.build/{matrix-id}\" \\
+            --deb-system \"{matrix-system}\" \\
+            --deb-release \"{matrix-release}\" \\
+            --deb-arch \"{matrix-arch}\" \\
+            --prefix {(shell-single-quoted (cfg-prefix c))} \\
+            --jobs \"{matrix-jobs}\" \\
+            --cache-mode postinstall \\
+            --reuse-build
+
+"
+       (mode-smoke-and-upload "cached")
+       (mode-smoke-and-upload "postinstall")))
+    f"{(generated-deb-code-notice "#")}name: deb build and release
+
+on:
+  push:
+    branches:
+      - main
+      - rc
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: build {matrix-system} {matrix-arch}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+{(deb-ci-pair-matrix-lines artifact-prefix base-targets targets)}    runs-on: {matrix-runner}
+    container:
+      image: {matrix-container}
+      options: --user root
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout deb-racket
+        uses: actions/checkout@v6
+
+      - name: Check generated repository layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x scripts/build-deb.sh
+          test -x scripts/verify-deb.sh
+          test -f SOURCES/.gitkeep
+
+      - name: Install Debian build dependencies
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          packages=\"{matrix-setup-packages}\"
+          [ -n \"$packages\" ] || {{ echo 'matrix setup_packages is empty'; exit 1; }}
+          apt-get update
+          apt-get install -y --no-install-recommends $packages
+
+{build-steps}  publish-deb:
     if: github.ref == 'refs/heads/main'
     needs: build-deb
     runs-on: ubuntu-24.04
@@ -5636,9 +5820,10 @@ jobs:
                                  "    if: github.ref == 'refs/heads/main'\n"
                                  "scripts/build-deb.sh"
                                  "scripts/verify-deb.sh"
-                                 "cache_mode:"
+                                 "--reuse-build"
                                  "package_name:"
-                                 "--cache-mode \"${{ matrix.cache_mode }}\""
+                                 "--cache-mode cached"
+                                 "--cache-mode postinstall"
                                  "actions/upload-artifact@v6"
                                  "actions/download-artifact@v6"
                                  "GH_REPO:"
@@ -12813,7 +12998,8 @@ end
     (check-true (string-contains? with "username: ${{ matrix.ghcr && github.actor || '' }}"))
     ;; the build and transaction rows of the listed system use the image,
     ;; the image row records its base; fedora keeps its base container
-    (check-equal? (length (regexp-match* (regexp-quote f"container: '{ref}'") with)) 3)
+    ;; one build row (both cache modes) and one transaction row
+    (check-equal? (length (regexp-match* (regexp-quote f"container: '{ref}'") with)) 2)
     (check-true (string-contains? with f"- image: '{ref}'\n            base: 'openeuler/openeuler:24.03-lts'"))
     (check-true (string-contains? with "container: 'fedora:44'\n            ghcr: false"))
     ;; the image carries the transaction packages too
