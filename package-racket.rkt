@@ -7793,8 +7793,8 @@ information.
     ;; The self catalog ships in the source tree as share/self-catalog and is
     ;; installed as <share>/racket/self-catalog. The installed config lives at
     ;; <sysconfdir>/racket/config.rktd, so "../.." reaches the install prefix
-    ;; both for Homebrew (/opt/homebrew/etc/racket -> /opt/homebrew) and for a
-    ;; plain unix-style prefix (<prefix>/etc/racket -> <prefix>). Keeping it
+    ;; both for Homebrew (<keg>/libexec/racket -> <keg>) and for a plain
+    ;; unix-style prefix (<prefix>/etc/racket -> <prefix>). Keeping it
     ;; ahead of the release catalogs makes `raco pkg` resolve every shipped
     ;; package to the exact archive checksum recorded in pkgs.rktd, so
     ;; `update-implies`-style checks no longer see a bogus mismatch against
@@ -8546,6 +8546,15 @@ information.
   ) ; end begin formula-sha256
 ) ; end define formula-sha256
 
+;; formulae before pkg-9.3.34.3 kept the Racket config in HOMEBREW_PREFIX/etc;
+;; incremental mode rewrites these strings and the validator rejects them
+(define brew-etc-config-strings
+  (list "--sysconfdir=#{etc}"
+        "etc/\"racket/config.rktd\""))
+(define brew-keg-config-strings
+  (list "--sysconfdir=#{libexec}"
+        "libexec/\"racket/config.rktd\""))
+
 (define (validate-formula-file! c formula-path)
   (begin
     (assert-nonempty-file 'validate-formula-file! formula-path)
@@ -8578,6 +8587,14 @@ information.
                           f"formula is missing expected content: {(string-join alternatives " | ")}")
       ) ; end unless needle present
     ) ; end for formula needle
+    ;; HOMEBREW_PREFIX/etc survives upgrades with the old version's paths,
+    ;; so the config must stay in the keg
+    (for ([stale (in-list brew-etc-config-strings)])
+      (when (string-contains? content stale)
+        (raise-user-error 'validate-formula-file! "~a"
+                          f"formula keeps the Racket config in HOMEBREW_PREFIX/etc ({stale}): {(clean-path-string formula-path)}")
+      ) ; end when stale etc config
+    ) ; end for stale etc config
     (when (cfg-with-docs? c)
       (for ([needle (in-list (list "raco docs --help"
                                    "raco doc --help"))])
@@ -8988,9 +9005,16 @@ information.
 
       rm_r dir"))
 			) ; end define with-info-domain-preserved
+			(define with-config-in-keg
+			  (for/fold ([text with-info-domain-preserved])
+			            ([old (in-list brew-etc-config-strings)]
+			             [new (in-list brew-keg-config-strings)])
+			    (string-replace text old new)
+			  ) ; end for/fold config strings
+			) ; end define with-config-in-keg
 			(write-text-file!
 			 formula-path
-			 with-info-domain-preserved)
+			 with-config-in-keg)
     (ensure-formula-docs-test! c formula-path)
     (validate-formula-file! c formula-path)
   ) ; end begin set-formula-source!
@@ -9026,7 +9050,7 @@ information.
     (define version (cfg-source-version c))
     (define rb-prefix (ruby-interpolate "prefix"))
     (define rb-man (ruby-interpolate "man"))
-    (define rb-etc (ruby-interpolate "etc"))
+    (define rb-libexec (ruby-interpolate "libexec"))
     (define rb-openssl-rpath (ruby-interpolate "formula_opt_lib(\"openssl@3\")"))
     (define rb-bin (ruby-interpolate "bin"))
     (define rb-lib (ruby-interpolate "lib"))
@@ -9063,8 +9087,11 @@ information.
   # These files are amended when packages are installed or removed.
   skip_clean \"lib/racket/launchers.rktd\", \"lib/racket/mans.rktd\"
 
+  # The config names this keg's own directories, so it stays in the keg.
+  # Under HOMEBREW_PREFIX/etc an upgrade keeps the old version's file and
+  # the new racket would load the old keg's packages and compiled cache.
   def racket_config
-    etc/\"racket/config.rktd\"
+    libexec/\"racket/config.rktd\"
   end
 
   def system_cache_root
@@ -9081,7 +9108,7 @@ information.
         --enable-macprefix
         --prefix={rb-prefix}
         --mandir={rb-man}
-        --sysconfdir={rb-etc}
+        --sysconfdir={rb-libexec}
         --enable-useprefix
       ]
 
@@ -9173,6 +9200,15 @@ information.
       before installing this formula:
         brew uninstall minimal-racket
         brew uninstall --cask racket
+
+      The installation scope lives in this version's keg. After an upgrade,
+      install or link your own installation-scope packages again with
+        raco pkg install --scope installation ...
+      and repeat any `raco pkg config -i --set` settings.
+
+      The Racket config is #{{racket_config}}. A
+      #{{HOMEBREW_PREFIX}}/etc/racket directory left by an older version
+      is not read and can be removed.
     EOS
   end
 
@@ -9181,6 +9217,8 @@ information.
     require \"timeout\"
 
     assert_match \"{version}\", shell_output(\"{rb-bin}/racket -e '(displayln (version))'\"){(if (cfg-with-docs? c) (formula-docs-test-content rb-bin) "")}
+    config_dir = shell_output(\"{rb-bin}/racket -l racket/base -l setup/dirs -e '(display (find-config-dir))'\")
+    assert_equal (libexec/\"racket\").to_s, File.expand_path(config_dir)
     output = shell_output(\"{rb-bin}/racket -e '(require racket/pvector) (displayln (pvector->list (pvector 1 2 3)))'\")
     assert_match \"(1 2 3)\", output
     system_cache_roots = [
@@ -12902,7 +12940,14 @@ jobs:
     depends_on \"ncurses\"
   end
 
+  def racket_config
+    etc/\"racket/config.rktd\"
+  end
+
   def install
+    args = %W[
+      --sysconfdir={(ruby-interpolate "etc")}
+    ]
     config_entries = [
       \"(default-scope . \\\"installation\\\")\",
       \"(compiled-file-cache-roots . (user system))\",
@@ -12936,6 +12981,10 @@ end
 	        (check-false (string-contains? content "source_racket_config"))
 	        (check-false (string-contains? content "configure_racket source_racket_config"))
 	        (check-true (string-contains? content "racket_config.atomic_write content"))
+	        (check-true (string-contains? content "--sysconfdir=#{libexec}\n"))
+	        (check-true (string-contains? content "libexec/\"racket/config.rktd\""))
+	        (check-false (string-contains? content "--sysconfdir=#{etc}"))
+	        (check-false (string-contains? content "etc/\"racket/config.rktd\""))
 	        (check-false (string-contains? content "inreplace racket_config"))
 	        (check-false (string-contains? content "inreplace \"etc/config.rktd\""))
 	        (check-false (string-contains? content "racket_config.write"))
@@ -12965,6 +13014,14 @@ end
 
   (test-case "full brew Formula template keeps runtime checks and dependencies"
     (define content (formula-content/full (test-cfg) test-sha256))
+    ;; the config names this keg's directories, so it must live in the keg:
+    ;; Homebrew keeps an existing HOMEBREW_PREFIX/etc file across upgrades
+    (check-true (string-contains? content "--sysconfdir=#{libexec}\n"))
+    (check-true (string-contains? content "libexec/\"racket/config.rktd\""))
+    (check-true (string-contains? content "assert_equal (libexec/\"racket\").to_s, File.expand_path(config_dir)"))
+    (check-true (string-contains? content "raco pkg install --scope installation"))
+    (check-false (string-contains? content "--sysconfdir=#{etc}"))
+    (check-false (string-contains? content "etc/\"racket/config.rktd\""))
     (for ([needle (in-list (list "class RacketAT9 < Formula"
                                  generated-code-notice-marker
                                  "url \"https://github.com/CutieDeng/racket/releases/download/v9.2.2/racket-minimal-9.2.2-src.tgz\""
