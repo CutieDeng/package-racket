@@ -1,4 +1,4 @@
 #hash((apt-release-repo . "CutieDeng/racket")
-      (apt-release-tag . "release-9.3.34")
+      (apt-release-tag . "release-9.3.35")
       (apt-release-token-file . "secret/ghtoken.rktd")
       (replace-release-asset . #t))
