@@ -86,4 +86,8 @@
 - 镜像首次构建 49–72 min（openEuler 镜像站在 GitHub runner 上 ≈ 82 kB/s），之后命中缓存 0.1 min。
 - deb 墙钟 +2.4 min 未拆解（**未知**）。
 
-下一项（S7，新增）：openEuler 事务步骤不再联网刷新元数据。做法二选一：镜像构建时保留 dnf 元数据缓存并设 `metadata_expire=never`；或事务步骤对本地 RPM 用 `--disablerepo='*'`（依赖已预装在镜像中，**推断**，需确认旧版本 RPM 的升级/降级路径不需要仓库）。预期 openEuler transactions 回到 ≈ 4–5 min，rpm 墙钟 ≈ 40 min（**推断**）。
+S7（新增，已完成，c3cc0ec）：openEuler 的 smoke 与 transactions 安装本次构建的 RPM 时不再联网。镜像预装 spec 的显式 Requires（libedit）并写入包清单标记 `/etc/rpm-racket-deps-image`；`install_local_rpms` 在标记存在且清单内的包都已安装时用 `--disablerepo='*'` 安装，否则或离线解析失败时带 warning 注解回退到仓库。代价：镜像行只对照镜像构建时的仓库验证依赖可满足，不再对照当时的在线仓库；Fedora/el9 不变。
+
+S7 实测（rc run 49276192683，**已验证**）：22 个作业全部成功，墙钟 53.8 min，其中包含 4 个新镜像的构建（10.0–35.4 min，标签随包清单变化）。openEuler 作业：构建 10.7–13.2 min（smoke 两步合计 1.6–1.8 min），transactions 3.5–4.7 min（上一轮 10.2–44.4 min）；8 个 openEuler 作业日志中无元数据下载、无回退 warning。
+
+镜像已存在时的 rpm 关键路径 ≈ 最慢构建（el9 23.5 min）+ transactions（≈ 4 min）≈ 28 min（**推断**：按本次各作业时长相加，未实测一次镜像全命中的运行）。el9 作业时长的主因是 SRPM 重建（S5 未单独拆分），是下一个可做项。
