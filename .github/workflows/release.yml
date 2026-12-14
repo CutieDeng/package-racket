@@ -166,6 +166,13 @@ jobs:
           path: rpm-racket
           token: ${{ secrets.PACKAGING_PUSH_TOKEN }}
 
+      - name: Checkout win-racket
+        uses: actions/checkout@v6
+        with:
+          repository: CutieDeng/win-racket
+          path: win-racket
+          token: ${{ secrets.PACKAGING_PUSH_TOKEN }}
+
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@main
 
@@ -221,7 +228,7 @@ jobs:
           # system/arch; the per-system matrix itself comes from
           # rpm-ci-config.rktd, whose rpm-release the plan already rewrote.
           racket package-racket.rkt \
-            --target brew-ci --target deb-spec --target deb-ci --target rpm-spec --target rpm-ci \
+            --target brew-ci --target deb-spec --target deb-ci --target rpm-spec --target rpm-ci --target windows-portable-ci \
             --prefix /usr \
             --racket-root ../racket-src \
             --homebrew-tap ../cutiedeng/homebrew-racket \
@@ -231,6 +238,7 @@ jobs:
             --rpm-system el9 \
             --rpm-release "$RELEASE" \
             --rpm-arch x86_64 \
+            --windows-repo-root ../win-racket \
             --artifact-dir artifacts
 
       - name: Push the downstream repositories
@@ -245,7 +253,7 @@ jobs:
           git config --global --unset-all http.https://github.com/.extraheader || true
           git config --global user.name "package-racket release"
           git config --global user.email "package-racket@users.noreply.github.com"
-          for dir in cutiedeng/homebrew-racket deb-racket rpm-racket; do
+          for dir in cutiedeng/homebrew-racket deb-racket rpm-racket win-racket; do
             git -C "$dir" add -A
             if git -C "$dir" diff --cached --quiet; then
               echo "$dir: no changes"

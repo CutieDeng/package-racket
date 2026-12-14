@@ -308,11 +308,7 @@ end
       (windows-targets . (#hash((arch . \"x86_64\")
                                 (runner . \"windows-2022\")
                                 (msvc-arch . \"x64\")
-                                (inno-arch . \"x64compatible\"))
-                          #hash((arch . \"arm64\")
-                                (runner . \"windows-11-arm\")
-                                (msvc-arch . \"arm64\")
-                                (inno-arch . \"arm64\"))))
+                                (inno-arch . \"x64compatible\"))))
       (nmake-target . \"plain-install\")
       (build-jobs . 2)
       (portable-dir-name . \"racket9\")
@@ -1387,6 +1383,60 @@ actual output:
     ) ; end with-temp-dir
   ) ; end test-case windows portable ci dry-run
 
+  (test-case "windows-portable-ci rejects an arm64 target: no librktcrypto build for it"
+    (with-temp-dir
+     (lambda (tmp)
+       (define windows-repo-root (make-fake-windows-repo! tmp))
+       (define ci-config-path (build-path tmp "windows-ci-config.rktd"))
+       (write-windows-ci-config! ci-config-path windows-repo-root #:publish-release? #f)
+       (define text (file->string ci-config-path))
+       (define with-arm64
+         (string-replace text
+                         "(inno-arch . \"x64compatible\"))))"
+                         "(inno-arch . \"x64compatible\"))
+                          #hash((arch . \"arm64\")
+                                (runner . \"windows-11-arm\")
+                                (msvc-arch . \"arm64\")
+                                (inno-arch . \"arm64\"))))"))
+       (check-not-equal? with-arm64 text)
+       (call-with-output-file ci-config-path #:exists 'truncate
+         (lambda (o) (write-string with-arm64 o)))
+       (define-values (exit-code out err)
+         (run-package (list "--target" "windows-portable-ci"
+                            "--windows-ci-config" (path-arg ci-config-path)
+                            "--dry-run")))
+       (check-not-equal? exit-code 0)
+       (check-contains (combined-output out err)
+                       "windows target arm64: librktcrypto has no Windows build for it")
+      ) ; end lambda temp dir
+    ) ; end with-temp-dir
+  ) ; end test-case windows portable ci rejects arm64
+
+  (test-case "windows-portable-ci rejects a non-x86_64 msvc-arch"
+    (with-temp-dir
+     (lambda (tmp)
+       (define windows-repo-root (make-fake-windows-repo! tmp))
+       (define ci-config-path (build-path tmp "windows-ci-config.rktd"))
+       (write-windows-ci-config! ci-config-path windows-repo-root #:publish-release? #f)
+       (define text (file->string ci-config-path))
+       (define cross
+         (string-replace text
+                         "(msvc-arch . \"x64\")\n                                (inno-arch"
+                         "(msvc-arch . \"x64_arm64\")\n                                (inno-arch"))
+       (check-not-equal? cross text)
+       (call-with-output-file ci-config-path #:exists 'truncate
+         (lambda (o) (write-string cross o)))
+       (define-values (exit-code out err)
+         (run-package (list "--target" "windows-portable-ci"
+                            "--windows-ci-config" (path-arg ci-config-path)
+                            "--dry-run")))
+       (check-not-equal? exit-code 0)
+       (check-contains (combined-output out err)
+                       "windows target msvc-arch x64_arm64: librktcrypto is only built for x64 or x86_amd64")
+      ) ; end lambda temp dir
+    ) ; end with-temp-dir
+  ) ; end test-case windows portable ci rejects cross msvc-arch
+
   (test-case "windows-portable-ci installs generated workflow into configured repository"
     (with-temp-dir
      (lambda (tmp)
@@ -1453,17 +1503,21 @@ actual output:
        (check-contains workflow-content "RegDeleteKeyIncludingSubkeys")
        (check-contains workflow-content "artifacts/*.exe")
        (check-contains workflow-content "windows-portable-ok")
-       ;; librktcrypto DLL build: clang toolchain per arch, DLL staged into the
-       ;; source root so the portable zip and installer both pick it up
-       (check-contains workflow-content "Install llvm-mingw (clang for librktcrypto DLL)")
-       (check-contains workflow-content "Build librktcrypto.dll with clang")
-       (check-contains workflow-content "ucrt-x86_64\\.zip")
-       (check-contains workflow-content "ucrt-aarch64\\.zip")
-       (check-contains workflow-content "x86_64-w64-mingw32-clang")
-       (check-contains workflow-content "aarch64-w64-mingw32-clang")
-       (check-contains workflow-content "rktcrypto.def")
-       (check-contains workflow-content "-lbcrypt")
-       (check-contains workflow-content "cp dllbuild/librktcrypto.dll \"$src/\"")
+       ;; librktcrypto is built by nmake itself with a pinned zig, before nmake;
+       ;; the separate llvm-mingw DLL build is gone
+       (check-contains workflow-content "Install zig (builds librktcrypto into the Racket DLL)")
+       (check-contains workflow-content "$ver = \"0.17.1\"")
+       (check-contains workflow-content "$sha = \"b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e\"")
+       (check-contains workflow-content "zig archive sha256 mismatch")
+       (check-contains workflow-content "\"RKTCRYPTO_ZIG=$zig\" | Out-File -FilePath $env:GITHUB_ENV")
+       (check-true (regexp-match? #rx"Install zig [(]builds librktcrypto.*Build Racket with nmake"
+                                  workflow-content))
+       (check-false (string-contains? workflow-content "llvm-mingw"))
+       (check-false (string-contains? workflow-content "librktcrypto.dll"))
+       ;; racket/crypto loads and computes on the assembled tree
+       (check-contains workflow-content "(digest-bytes (quote sha256) #\"abc\")")
+       (check-contains workflow-content "windows-crypto-ok")
+       (check-contains workflow-content "Windows racket/crypto smoke failed with exit")
        ;; hard TLS smoke on the assembled portable tree
        (check-contains workflow-content "ssl-available?")
        (check-contains workflow-content "(ssl-connect \"example.com\" 443 (quote secure))")
@@ -1473,27 +1527,25 @@ actual output:
        (check-contains workflow-content "actions/download-artifact@v6")
        (check-contains workflow-content "GH_TOKEN: ${{ secrets.WINDOWS_RELEASE_TOKEN }}")
        (check-contains workflow-content "gh release upload \"$RELEASE_TAG\" -R \"$RELEASE_REPO\"")
-       ;; both per-arch build jobs are present
+       ;; x86_64 is the only Windows build job
        (check-contains workflow-content "build-windows-x86_64:")
-       (check-contains workflow-content "build-windows-arm64:")
+       (check-false (string-contains? workflow-content "build-windows-arm64"))
+       ;; candidates build on the rc branch; publishing stays on main
+       (check-contains workflow-content "    branches:\n      - main\n      - rc\n")
+       (check-contains workflow-content "  publish-windows-portable:\n    needs: [build-windows-x86_64]\n    if: github.ref == 'refs/heads/main'\n")
        (check-contains workflow-content "publish-windows-portable:")
-       ;; both runners and MSVC arches are present
-       (check-contains workflow-content "runs-on: windows-11-arm")
+       (check-false (string-contains? workflow-content "windows-11-arm"))
        (check-contains workflow-content "MSVC_ARCH: 'x64'")
-       (check-contains workflow-content "MSVC_ARCH: 'arm64'")
-       ;; arm64 artifact names
-       (check-contains workflow-content "ZIP_NAME: 'racket9-9.3.5.2-windows-arm64.zip'")
-       (check-contains workflow-content "EXE_NAME: 'racket9-9.3.5.2-windows-arm64-setup.exe'")
-       (check-contains workflow-content "CACHED_EXE_NAME: 'racket9-9.3.5.2-windows-arm64-setup-cached.exe'")
+       ;; x86_64 artifact names
+       (check-contains workflow-content "ZIP_NAME: 'racket9-9.3.5.2-windows-x86_64.zip'")
+       (check-contains workflow-content "EXE_NAME: 'racket9-9.3.5.2-windows-x86_64-setup.exe'")
+       (check-contains workflow-content "CACHED_EXE_NAME: 'racket9-9.3.5.2-windows-x86_64-setup-cached.exe'")
        (check-contains workflow-content "racket-installer-cached.iss")
-       (check-contains workflow-content "EXPECTED_EXES: '4'")
-       (check-contains workflow-content "EXPECTED_ZIPS: '4'")
+       (check-contains workflow-content "EXPECTED_EXES: '2'")
+       (check-contains workflow-content "EXPECTED_ZIPS: '2'")
        (check-contains workflow-content "Build cached portable zip (in-tree compiled)")
-       ;; per-arch Inno architectures
        (check-contains workflow-content "ArchitecturesAllowed=x64compatible")
-       (check-contains workflow-content "ArchitecturesAllowed=arm64")
-       ;; publish job needs both build jobs and downloads both artifacts
-       (check-contains workflow-content "needs: [build-windows-x86_64, build-windows-arm64]")
+       (check-contains workflow-content "needs: [build-windows-x86_64]")
        (check-contains workflow-content "pattern: 'windows-*'")
        (check-contains workflow-content "merge-multiple: true")
       ) ; end lambda temp dir

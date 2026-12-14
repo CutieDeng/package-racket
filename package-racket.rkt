@@ -6193,12 +6193,22 @@ jobs:
     (define arch
       (normalize-windows-ci-target-arch
        (config-required-string 'windows-ci-config target 'arch)))
+    (unless (string=? arch "x86_64")
+      (raise-user-error 'windows-ci-config "~a"
+                        f"windows target {arch}: librktcrypto has no Windows build for it (zig, x86_64 only); remove the target")
+    ) ; end unless x86_64 target
     (define runner
       (assert-windows-ci-runner
        (config-required-string 'windows-ci-config target 'runner)))
     (define msvc-arch
       (assert-windows-ci-msvc-arch
        (config-required-string 'windows-ci-config target 'msvc-arch)))
+    ;; Only these give an x86_64 (ta6nt) build, the one lib.zuo builds
+    ;; librktcrypto for; any other leaves it out without an error.
+    (unless (member msvc-arch '("x64" "x86_amd64") string=?)
+      (raise-user-error 'windows-ci-config "~a"
+                        f"windows target msvc-arch {msvc-arch}: librktcrypto is only built for x64 or x86_amd64")
+    ) ; end unless x86_64 msvc-arch
     (define inno-arch
       (assert-windows-ci-inno-arch
        (config-optional-string 'windows-ci-config target 'inno-arch default-windows-ci-inno-arch)))
@@ -6546,13 +6556,13 @@ racket package-racket.rkt \\
 ;; Emits the YAML for a single per-arch Windows portable build job. Every step
 ;; is identical across arches; only the arch-varying values (job id, runner,
 ;; MSVC arch, artifact/zip/exe names, and Inno architecture) differ.
-(define (windows-ci-mingw-arch who arch)
-  (cond
-    [(string=? arch "x86_64") "x86_64"]
-    [(string=? arch "arm64") "aarch64"]
-    [else (raise-user-error who "~a" f"no llvm-mingw arch mapping for windows arch: {arch}")]
-  ) ; end cond windows arch to llvm-mingw arch
-) ; end define windows-ci-mingw-arch
+;; librktcrypto is built by the Racket build itself on Windows: lib.zuo's
+;; rktcrypto-windows-zig compiles it with `zig cc -target x86_64-windows-msvc`
+;; and links it into the Racket DLL. The pin matches racket's ci_win.yml.
+;; There is no Windows arm64 build of librktcrypto, so an arm64 target would
+;; ship without racket/crypto; windows-ci-normalize-target rejects it.
+(define windows-ci-zig-version "0.17.1")
+(define windows-ci-zig-sha256 "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e")
 
 (define (windows-ci-build-job c
                               #:job-id job-id
@@ -6570,8 +6580,10 @@ racket package-racket.rkt \\
                               #:jobs jobs
                               #:source-url source-url
                               #:source-sha source-sha)
-  (define mingw-arch (windows-ci-mingw-arch 'windows-ci-build-job arch))
-  (define github-token-expr "${{ github.token }}")
+  (unless (string=? arch "x86_64")
+    (raise-user-error 'windows-ci-build-job "~a"
+                      f"librktcrypto has no Windows build for arch {arch}; only x86_64 is supported")
+  ) ; end unless x86_64
   f"
   {job-id}:
     name: build windows {arch}
@@ -6631,6 +6643,27 @@ racket package-racket.rkt \\
             throw \"source archive must contain exactly one top-level directory\"
           }}
           \"SRC_DIR=$($entries[0].FullName)\" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install zig (builds librktcrypto into the Racket DLL)
+        shell: pwsh
+        run: |
+          $ver = \"{windows-ci-zig-version}\"
+          $sha = \"{windows-ci-zig-sha256}\"
+          $zip = Join-Path $env:RUNNER_TEMP \"zig.zip\"
+          Invoke-WebRequest -Uri \"https://ziglang.org/download/$ver/zig-x86_64-windows-$ver.zip\" -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($got -ne $sha) {{
+            throw \"zig archive sha256 mismatch: expected $sha got $got\"
+          }}
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP \"zig\")
+          $dir = Join-Path $env:RUNNER_TEMP \"zig\\zig-x86_64-windows-$ver\"
+          $zig = Join-Path $dir \"zig.exe\"
+          & $zig version
+          if ($LASTEXITCODE -ne 0) {{
+            throw \"zig version failed with exit $LASTEXITCODE\"
+          }}
+          # An explicit path: lib.zuo leaves librktcrypto out when zig is not found.
+          \"RKTCRYPTO_ZIG=$zig\" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Build Racket with nmake
         shell: pwsh
@@ -6700,42 +6733,6 @@ racket package-racket.rkt \\
             }}
             throw \"nmake build failed with exit $LASTEXITCODE\"
           }}
-
-      - name: Install llvm-mingw (clang for librktcrypto DLL)
-        shell: bash
-        run: |
-          set -euxo pipefail
-          api=\"https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest\"
-          url=$(curl -fsSL -H \"Authorization: Bearer {github-token-expr}\" \"$api\" \\
-                | grep -oE '\"browser_download_url\": *\"[^\"]*ucrt-{mingw-arch}\\.zip\"' \\
-                | head -1 | sed -E 's/.*\"(https[^\"]+)\"/\\1/')
-          echo \"llvm-mingw asset: $url\"
-          test -n \"$url\"
-          curl -fsSL \"$url\" -o llvm-mingw.zip
-          mkdir -p \"$HOME/llvm-mingw\"
-          unzip -q llvm-mingw.zip -d \"$HOME/llvm-mingw\"
-          bindir=$(dirname \"$(find \"$HOME/llvm-mingw\" -name clang.exe | head -1)\")
-          echo \"$bindir\" >> \"$GITHUB_PATH\"
-          \"$bindir/{mingw-arch}-w64-mingw32-clang\" --version
-
-      - name: Build librktcrypto.dll with clang
-        shell: bash
-        run: |
-          set -euxo pipefail
-          src=$(cygpath -u \"$SRC_DIR\")
-          crypto=$(dirname \"$(find \"$src/src\" -name rktcrypto_ecc.c | head -1)\")
-          echo \"librktcrypto sources: $crypto\"
-          test -n \"$crypto\"
-          mkdir -p dllbuild
-          grep -o '\"rktcrypto[^\"]*\\.[cS]\"' \"$crypto/build.zuo\" | tr -d '\"' > dllbuild/sources.txt
-          n=$(wc -l < dllbuild/sources.txt)
-          echo \"librktcrypto source count: $n\"
-          test \"$n\" -ge 70
-          cc={mingw-arch}-w64-mingw32-clang
-          cat dllbuild/sources.txt | xargs -P 4 -I@SRC@ sh -c \"$cc -c -O3 -I'$crypto' -o 'dllbuild/@SRC@.o' '$crypto/@SRC@'\"
-          $cc -shared -o dllbuild/librktcrypto.dll dllbuild/*.o \"$crypto/rktcrypto.def\" -lbcrypt
-          cp dllbuild/librktcrypto.dll \"$src/\"
-          ls -l \"$src/librktcrypto.dll\"
 
       - name: Install Inno Setup
         shell: pwsh
@@ -6807,12 +6804,19 @@ racket package-racket.rkt \\
           if ($LASTEXITCODE -ne 0) {{
             throw \"Racket smoke check failed with exit $LASTEXITCODE\"
           }}
-          & $racketExe.FullName -e '(require openssl racket/port) (unless ssl-available? (error (quote tls) \"ssl-available? is #f: librktcrypto.dll missing next to Racket.exe\")) (define-values (i o) (ssl-connect \"example.com\" 443 (quote secure))) (write-string \"GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n\" o) (flush-output o) (define s (read-line i)) (close-input-port i) (close-output-port o) (unless (regexp-match? #rx\"200\" s) (error (quote tls) s)) (displayln \"windows-tls-ok\")' | Tee-Object -Variable tlsOut
+          & $racketExe.FullName -e '(require openssl racket/port) (unless ssl-available? (error (quote tls) \"ssl-available? is #f: librktcrypto not linked into the Racket DLL\")) (define-values (i o) (ssl-connect \"example.com\" 443 (quote secure))) (write-string \"GET / HTTP/1.1\\r\\nHost: example.com\\r\\nConnection: close\\r\\n\\r\\n\" o) (flush-output o) (define s (read-line i)) (close-input-port i) (close-output-port o) (unless (regexp-match? #rx\"200\" s) (error (quote tls) s)) (displayln \"windows-tls-ok\")' | Tee-Object -Variable tlsOut
           if ($LASTEXITCODE -ne 0) {{
             throw \"Windows TLS smoke failed with exit $LASTEXITCODE\"
           }}
           if (($tlsOut -join \"`n\") -notmatch 'windows-tls-ok') {{
             throw \"Windows TLS smoke did not print windows-tls-ok\"
+          }}
+          & $racketExe.FullName -e '(require racket/crypto file/sha1) (define h (bytes->hex-string (digest-bytes (quote sha256) #\"abc\"))) (unless (equal? h \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") (error (quote crypto) \"sha256 of abc: ~a\" h)) (displayln \"windows-crypto-ok\")' | Tee-Object -Variable cryptoOut
+          if ($LASTEXITCODE -ne 0) {{
+            throw \"Windows racket/crypto smoke failed with exit $LASTEXITCODE\"
+          }}
+          if (($cryptoOut -join \"`n\") -notmatch 'windows-crypto-ok') {{
+            throw \"Windows racket/crypto smoke did not print windows-crypto-ok\"
           }}
           & $racketExe.FullName -e '(require racket/random/generator) (unless rktrandom-available? (error (quote rktrandom) \"rktrandom-available? is #f: librktrandom not linked into Racket.exe\")) (define g (make-rgen 42)) (define xs (for/list ([i (in-range 4)]) (rgen-u64 g))) (unless (equal? xs (list 17334047174172577666 1019500725184315962 11076454993390921235 13198794054228246118)) (error (quote rktrandom) \"seed-42 xoshiro256++ stream diverges from the Unix reference\" xs)) (displayln \"windows-rktrandom-ok\")' | Tee-Object -Variable rndOut
           if ($LASTEXITCODE -ne 0) {{
@@ -7402,6 +7406,7 @@ on:
   push:
     branches:
       - main
+      - rc
   workflow_dispatch:
 
 permissions:
@@ -7491,6 +7496,11 @@ jobs:{build-jobs-yaml}{(windows-ci-publish-job-content config)}"
                                          "raco setup --system --no-user --reset-cache -D --no-pkg-deps"
                                          "RegDeleteKeyIncludingSubkeys"
                                          "windows-portable-ok"
+                                         "      - rc\n"
+                                         "Install zig (builds librktcrypto into the Racket DLL)"
+                                         "RKTCRYPTO_ZIG=$zig"
+                                         "windows-tls-ok"
+                                         "windows-crypto-ok"
                                          "actions/upload-artifact@v6")
                                    arch-needles))])
       (unless (string-contains? content needle)
@@ -7505,6 +7515,7 @@ jobs:{build-jobs-yaml}{(windows-ci-publish-job-content config)}"
           (raise-user-error 'validate-windows-ci-workflow! "~a" f"Windows publish workflow missing: {needle}")
         ) ; end unless workflow contains publish needle
       ) ; end for publish needle
+      (assert-jobs-gated-to-main! 'validate-windows-ci-workflow! content '("publish-windows-portable"))
     ) ; end when publish release
   ) ; end begin validate-windows-ci-workflow!
 ) ; end define validate-windows-ci-workflow!
