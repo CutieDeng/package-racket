@@ -1760,10 +1760,18 @@ printf 'DEB package name: %s\\n' \"$PACKAGE_NAME\"
 printf 'Source archive: %s\\n' \"${{SOURCE_ARCHIVE:-$SOURCE_URL}}\"
 printf 'DEB output: %s\\n' \"$ARTIFACT_DIR/$DEB_NAME\"
 
+# --reuse-build: the earlier build records its settings here and a reuse
+# must match them, so a tree built for another prefix, system, arch or
+# source is never packaged
+REUSE_STAMP=\"$WORK_DIR/reuse-build.settings\"
+REUSE_SETTINGS=\"system=$DEB_SYSTEM release=$DEB_RELEASE arch=$NORMALIZED_ARCH prefix=$PREFIX source=$(basename \"$SOURCE_PATH\")\"
 if [ \"$DRY_RUN\" = 0 ]; then
   if [ \"$REUSE_BUILD\" = 1 ]; then
+    [ -f \"$REUSE_STAMP\" ] || usage_error \"--reuse-build needs an earlier successful build in $WORK_DIR\"
+    [ \"$(cat \"$REUSE_STAMP\")\" = \"$REUSE_SETTINGS\" ] || usage_error \"--reuse-build settings differ from the earlier build: $(cat \"$REUSE_STAMP\") vs $REUSE_SETTINGS\"
     [ -d \"$EXTRACT_ROOT\" ] || usage_error \"--reuse-build needs the source tree of an earlier build in $WORK_DIR\"
   else
+    rm -f \"$REUSE_STAMP\"
     reset_output_dir 0 \"$SOURCE_WORK\"
     reset_output_dir 0 \"$EXTRACT_ROOT\"
   fi
@@ -1902,6 +1910,9 @@ require_nonempty_file \"$DEBIAN_DIR/postrm\"
 require_nonempty_file \"$DEBIAN_DIR/md5sums\"
 mkdir -p \"$ARTIFACT_DIR\"
 dpkg-deb --root-owner-group --build \"$STAGE_ROOT\" \"$ARTIFACT_DIR/$DEB_NAME\"
+if [ \"$REUSE_BUILD\" = 0 ]; then
+  printf '%s\\n' \"$REUSE_SETTINGS\" > \"$REUSE_STAMP\"
+fi
 \"$REPO_ROOT/scripts/verify-deb.sh\" --deb \"$ARTIFACT_DIR/$DEB_NAME\" --deb-system \"$DEB_SYSTEM\" --deb-release \"$DEB_RELEASE\" --deb-arch \"$NORMALIZED_ARCH\" --cache-mode \"$CACHE_MODE\"
 printf 'DEB package: %s\\n' \"$ARTIFACT_DIR/$DEB_NAME\"
 ")
@@ -3565,14 +3576,23 @@ printf 'RPM package name: %s\\n' \"$RPM_PACKAGE_NAME\"
 printf 'Source archive: %s\\n' \"${{SOURCE_ARCHIVE:-$SOURCE_URL}}\"
 printf 'RPM output: %s\\n' \"$ARTIFACT_DIR/$RPM_NAME\"
 
+# --reuse-build: the earlier build records its settings here and a reuse
+# must match them, so a tree built for another prefix, system, arch or
+# source is never packaged
+REUSE_STAMP=\"$WORK_DIR/reuse-build.settings\"
+REUSE_SETTINGS=\"system=$RPM_SYSTEM release=$RPM_RELEASE arch=$NORMALIZED_ARCH prefix=$PREFIX source=$(basename \"$SOURCE_PATH\")\"
 if [ \"$REUSE_BUILD\" = 1 ]; then
   if [ \"$DRY_RUN\" = 0 ]; then
-    [ -d \"$RPMBUILD_ROOT/BUILD\" ] || usage_error \"--reuse-build needs the rpmbuild tree of an earlier build in $WORK_DIR\"
+    [ -f \"$REUSE_STAMP\" ] || usage_error \"--reuse-build needs an earlier successful build in $WORK_DIR\"
+    [ \"$(cat \"$REUSE_STAMP\")\" = \"$REUSE_SETTINGS\" ] || usage_error \"--reuse-build settings differ from the earlier build: $(cat \"$REUSE_STAMP\") vs $REUSE_SETTINGS\"
+    find \"$RPMBUILD_ROOT/BUILD\" -mindepth 1 -print -quit | grep -q . \\
+      || usage_error \"--reuse-build found no build tree in $RPMBUILD_ROOT/BUILD (the earlier build needs --rpmbuild-arg --noclean)\"
     # %prep, which checks the archive digest, ran in the earlier build
     require_nonempty_file \"$SOURCE_PATH\"
   fi
   RPMBUILD_ARGS+=(--noprep)
 else
+  [ \"$DRY_RUN\" = 1 ] || rm -f \"$REUSE_STAMP\"
   prepare_rpmbuild_tree \"$DRY_RUN\" \"$RPMBUILD_ROOT\"
 fi
 if [ \"$DRY_RUN\" = 0 ]; then
@@ -3605,6 +3625,9 @@ if [ \"$DRY_RUN\" = 1 ]; then
 else
   require_nonempty_file \"$RPM_OUTPUT\"
   require_nonempty_file \"$SRPM_OUTPUT\"
+  if [ \"$REUSE_BUILD\" = 0 ]; then
+    printf '%s\\n' \"$REUSE_SETTINGS\" > \"$REUSE_STAMP\"
+  fi
   mkdir -p \"$ARTIFACT_DIR\"
   cp \"$RPM_OUTPUT\" \"$ARTIFACT_DIR/$RPM_NAME\"
   \"$REPO_ROOT/scripts/verify-rpm.sh\" --rpm \"$ARTIFACT_DIR/$RPM_NAME\" --rpm-system \"$RPM_SYSTEM\" --rpm-release \"$RPM_RELEASE\" --rpm-arch \"$NORMALIZED_ARCH\" --cache-mode \"$CACHE_MODE\" --prefix \"$PREFIX\"
@@ -4290,6 +4313,11 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
 
 (define rpm-ci-transaction-packages '("createrepo_c" "findutils" "rpm-build"))
 
+;; the Dockerfile step that installs $PACKAGES; part of the image tag hash,
+;; so changing it builds new images without an epoch bump
+(define rpm-ci-image-run
+  "RUN set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; for attempt in 1 2 3; do if $pm -y install $PACKAGES; then break; fi; if [ \"$attempt\" = 3 ]; then exit 1; fi; $pm clean all; sleep $((attempt * 15)); done; $pm clean all")
+
 (define (rpm-ci-dependency-image-config config)
   (begin
     (define image (hash-ref config 'dependency-image #f))
@@ -4297,9 +4325,9 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
       [(not image) #f]
       [else
        (unless (and (string? image)
-                    (regexp-match? #px"^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+$" image))
+                    (regexp-match? #px"^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._/-]+$" image))
          (raise-user-error 'rpm-ci-config "~a"
-                           f"dependency-image must be a lowercase image name without a tag: {image}")
+                           f"dependency-image must be a lowercase ghcr.io image name without a tag: {image}")
        ) ; end unless image name
        (define systems (config-required-list 'rpm-ci-config config 'dependency-image-systems))
        (unless (and (pair? systems) (andmap string? systems))
@@ -4328,6 +4356,7 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
   (begin
     (define key
       (string-join (list* (hash-ref image-config 'epoch)
+                          rpm-ci-image-run
                           (hash-ref target 'container)
                           (rpm-ci-image-packages target))
                    "\n"))
@@ -4463,7 +4492,11 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
 "
           ""))
     (define packages-read (if images? "      packages: read\n" ""))
-    (define build-needs (if images? "    needs: dependency-images\n" ""))
+    ;; with a status function the build rows still run when an image job
+    ;; failed: rows on that image fail at the container pull, the others
+    ;; build as before (publish still needs every row)
+    (define build-needs
+      (if images? "    needs: dependency-images\n    if: ${{ !cancelled() }}\n" ""))
     (define dependency-images-job
       (if images?
           f"  dependency-images:
@@ -4489,14 +4522,21 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
           set -euo pipefail
           registry=\"${{IMAGE%%/*}}\"
           printf '%s' \"$REGISTRY_TOKEN\" | docker login \"$registry\" -u \"$REGISTRY_USER\" --password-stdin
-          if docker manifest inspect \"$IMAGE\" >/dev/null 2>&1; then
+          # build only when the registry says the tag does not exist; any
+          # other error (auth, rate limit, 5xx) must not overwrite a tag
+          # other jobs may already be pulling
+          if inspect=$(docker manifest inspect \"$IMAGE\" 2>&1); then
             echo \"$IMAGE already exists\"
             exit 0
+          fi
+          if ! printf '%s\\n' \"$inspect\" | grep -qiE 'no such manifest|manifest unknown'; then
+            printf 'cannot tell whether %s exists:\\n%s\\n' \"$IMAGE\" \"$inspect\"
+            exit 1
           fi
           printf '%s\\n' \\
             \"FROM $BASE\" \\
             'ARG PACKAGES' \\
-            'RUN set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; for attempt in 1 2 3; do if $pm -y install $PACKAGES; then break; fi; if [ \"$attempt\" = 3 ]; then exit 1; fi; $pm clean all; sleep $((attempt * 15)); done; $pm clean all' \\
+            {(shell-single-quoted rpm-ci-image-run)} \\
             > Dockerfile
           docker build --build-arg PACKAGES=\"$PACKAGES\" -t \"$IMAGE\" - < Dockerfile
           docker push \"$IMAGE\"
@@ -4600,7 +4640,7 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
       - name: Upload RPM artifact ({mode})
         uses: actions/upload-artifact@v6
         with:
-          name: {artifact-prefix}-{matrix-id}-{mode}
+          name: ${{{{ matrix.artifact_{mode} }}}}
           path: artifacts/{mode}/*.rpm
           if-no-files-found: error
 
@@ -5288,6 +5328,24 @@ jobs:
         ) ; end unless workflow contains target needle
       ) ; end for target needle
     ) ; end for target
+    (when (rpm-ci-dependency-image-config config)
+      (for ([needle (in-list (list "  dependency-images:\n"
+                                   "    needs: dependency-images\n"
+                                   "      packages: write\n"
+                                   "      packages: read\n"
+                                   "      credentials:\n"
+                                   "rpm -q --whatprovides"))])
+        (unless (string-contains? content needle)
+          (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow missing image plumbing: {needle}")
+        ) ; end unless image needle
+      ) ; end for image needle
+    ) ; end when images configured
+    (for ([mode (in-list '("cached" "postinstall"))])
+      (define upload (string-append "          name: ${{ matrix.artifact_" mode " }}\n"))
+      (unless (string-contains? content upload)
+        (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow does not upload the {mode} artifact by its matrix name")
+      ) ; end unless upload
+    ) ; end for mode upload
     (assert-jobs-gated-to-main! 'validate-rpm-ci-workflow! content
                                 '("publish-rpm" "deploy-rpm-repository"))
     (when (string-contains? content "${ matrix")
@@ -5639,7 +5697,7 @@ jobs:
       - name: Upload DEB artifact ({mode})
         uses: actions/upload-artifact@v6
         with:
-          name: {artifact-prefix}-{matrix-id}-{mode}
+          name: ${{{{ matrix.artifact_{mode} }}}}
           path: artifacts/{mode}/*.deb
           if-no-files-found: error
 
@@ -5862,6 +5920,12 @@ jobs:
         ) ; end unless workflow contains target needle
       ) ; end for target needle
     ) ; end for target
+    (for ([mode (in-list '("cached" "postinstall"))])
+      (define upload (string-append "          name: ${{ matrix.artifact_" mode " }}\n"))
+      (unless (string-contains? content upload)
+        (raise-user-error 'validate-deb-ci-workflow! "~a" f"DEB CI workflow does not upload the {mode} artifact by its matrix name")
+      ) ; end unless upload
+    ) ; end for mode upload
     (assert-jobs-gated-to-main! 'validate-deb-ci-workflow! content '("publish-deb"))
   ) ; end begin validate-deb-ci-workflow!
 ) ; end define validate-deb-ci-workflow!
@@ -13019,10 +13083,18 @@ end
                (lambda ()
                  (rpm-ci-dependency-image-config
                   (hash-set image-config 'dependency-image-systems '("el9")))))
-    (check-exn #rx"lowercase image name without a tag"
+    (check-exn #rx"lowercase ghcr.io image name without a tag"
                (lambda ()
                  (rpm-ci-dependency-image-config
-                  (hash-set image-config 'dependency-image "ghcr.io/CutieDeng/deps:latest")))))
+                  (hash-set image-config 'dependency-image "ghcr.io/CutieDeng/deps:latest"))))
+    ;; the jobs log in to ghcr with GITHUB_TOKEN, so other registries are refused
+    (check-exn #rx"lowercase ghcr.io image name without a tag"
+               (lambda ()
+                 (rpm-ci-dependency-image-config
+                  (hash-set image-config 'dependency-image "quay.io/cutiedeng/deps"))))
+    ;; one failed image does not skip the rows that use no image
+    (check-true (string-contains? with "    needs: dependency-images\n    if: ${{ !cancelled() }}\n"))
+    (check-true (string-contains? with "grep -qiE 'no such manifest|manifest unknown'")))
 
   (test-case "publishing jobs must each be gated to refs/heads/main"
     (define (workflow publish-if deploy-if)
