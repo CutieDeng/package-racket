@@ -8109,19 +8109,23 @@ information.
 		                                 "racket_config.atomic_write content"
 		                                 "(compiled-file-system-cache-root . \\\"#{system_cache_root}\\\")"
 		                                 "content.sub!(/\\)\\s*\\z/"
-				                                 "setup_system_cache"
+				                                 ;; incremental mode keeps the helper methods; full
+				                                 ;; mode inlines them (Homebrew/SingleUseMethod)
+				                                 '("setup_system_cache" "system_cache_root.mkpath")
 				                                 "with_setup_bootstrap_config"
 				                                 "could not prepare Racket setup bootstrap config"
-			                                 "preserve_compiled_cache_dir?"
+			                                 '("preserve_compiled_cache_dir?" "preserved_root = system_cache_root.cleanpath")
 			                                 "next if dir.end_with?(\"/info-domain/compiled\")"
-			                                 "system_cache_populated?"
+			                                 '("system_cache_populated?" "system compiled cache is empty")
 			                                 "prefix/\"var/cache/racket/compiled#{share}/racket/collects\""
 					                                 "system bin/\"racket\", \"-U\", \"-G\", config_dir.to_s, \"-N\", \"raco\", \"-l-\", \"raco\", \"setup\",\n             \"--system\", \"--no-user\", \"--reset-cache\", \"-D\", \"--no-pkg-deps\", \"--no-launcher\""
 	                                 "test do"
 	                                 f"assert_match \"{(cfg-source-version c)}\""))])
-      (unless (string-contains? content needle)
+      ;; a needle is a string, or a list of alternatives of which one must occur
+      (define alternatives (if (string? needle) (list needle) needle))
+      (unless (for/or ([alt (in-list alternatives)]) (string-contains? content alt))
         (raise-user-error 'validate-formula-file! "~a"
-                          f"formula is missing expected content: {needle}")
+                          f"formula is missing expected content: {(string-join alternatives " | ")}")
       ) ; end unless needle present
     ) ; end for formula needle
     (when (cfg-with-docs? c)
@@ -8579,7 +8583,7 @@ information.
     (define rb-root (ruby-interpolate "root"))
     (define rb-share (ruby-interpolate "share"))
     (define rb-empty-home (ruby-interpolate "empty_home"))
-    (define rb-test-script (ruby-interpolate "testpath/\"interactive-packages.rkt\""))
+    (define rb-test-script (ruby-interpolate "interactive_packages"))
     f"{(generated-code-notice "#")}class RacketAT9 < Formula
   desc \"Modern programming language in the Lisp/Scheme family\"
   homepage \"https://racket-lang.org/\"
@@ -8615,25 +8619,6 @@ information.
 
   def system_cache_root
     prefix/\"var/cache/racket/compiled\"
-  end
-
-  def configure_racket
-    config_entries = [
-      \"(default-scope . \\\"installation\\\")\",
-      \"(compiled-file-cache-roots . (user system))\",
-      \"(compiled-file-system-cache-root . \\\"#{{system_cache_root}}\\\")\",
-    ].join(\" \")
-    content = racket_config.read
-    %w[
-      default-scope
-      compiled-file-cache-roots
-      compiled-file-system-cache-root
-    ].each do |key|
-      content = content.gsub(/\\s*\\(#{{Regexp.escape(key)}}\\s+\\.\\s+(?:\"[^\"]*\"|\\([^)]*\\)|[^\\s)]*)\\)/, \"\")
-    end
-    raise \"could not append Racket config entries\" unless content.sub!(/\\)\\s*\\z/, \" #{{config_entries}})\\n\")
-
-    racket_config.atomic_write content
   end
 
   def install
@@ -8674,24 +8659,44 @@ information.
     end
 
     system bin/\"raco\", \"setup\", \"--no-user\", \"--no-zo\"
-    configure_racket
+
+    config_entries = [
+      \"(default-scope . \\\"installation\\\")\",
+      \"(compiled-file-cache-roots . (user system))\",
+      \"(compiled-file-system-cache-root . \\\"#{{system_cache_root}}\\\")\",
+    ].join(\" \")
+    content = racket_config.read
+    %w[
+      default-scope
+      compiled-file-cache-roots
+      compiled-file-system-cache-root
+    ].each do |key|
+      content = content.gsub(/\\s*\\(#{{Regexp.escape(key)}}\\s+\\.\\s+(?:\"[^\"]*\"|\\([^)]*\\)|[^\\s)]*)\\)/, \"\")
+    end
+    raise \"could not append Racket config entries\" unless content.sub!(/\\)\\s*\\z/, \" #{{config_entries}})\\n\")
+
+    racket_config.atomic_write content
+
     # Bottles and source builds alike populate the system compiled cache and
     # prune ordinary compiled directories here: Homebrew rejects
     # `post_install` (FormulaAudit/InstallSteps) and its step DSL cannot
-    # express the globbing and filtered removal below.
-    setup_system_cache
-    remove_precompiled_cache
-  end
+    # express the globbing and filtered removal below. The steps are inline
+    # because Homebrew/SingleUseMethod rejects single-caller helpers.
+    system_cache_root.mkpath
+    with_setup_bootstrap_config do |config_dir|
+      system bin/\"racket\", \"-U\", \"-G\", config_dir.to_s, \"-N\", \"raco\", \"-l-\", \"raco\", \"setup\",
+             \"--system\", \"--no-user\", \"--reset-cache\", \"-D\", \"--no-pkg-deps\", \"--no-launcher\"
+    end
 
-  def system_cache_roots
-    [
-      prefix/\"var/cache/racket/compiled{rb-share}/racket/collects\",
-      prefix/\"var/cache/racket/compiled{rb-share}/racket/pkgs\",
-    ]
-  end
+    preserved_root = system_cache_root.cleanpath
+    Dir[\"{rb-prefix}/**/compiled\"].sort_by(&:length).reverse_each do |dir|
+      path = Pathname(dir).cleanpath
+      next if path == preserved_root
+      next if path.to_s.start_with?(\"#{{preserved_root}}/\") || preserved_root.to_s.start_with?(\"#{{path}}/\")
+      next if dir.end_with?(\"/info-domain/compiled\")
 
-  def system_cache_populated?
-    system_cache_roots.all? {{ |root| !Dir[\"{rb-root}/**/compiled/*.zo\"].empty? }}
+      rm_r dir
+    end
   end
 
   def with_setup_bootstrap_config
@@ -8706,31 +8711,6 @@ information.
 
       (config_dir/\"config.rktd\").write content
       yield config_dir
-    end
-  end
-
-  def setup_system_cache
-    system_cache_root.mkpath
-    with_setup_bootstrap_config do |config_dir|
-      system bin/\"racket\", \"-U\", \"-G\", config_dir.to_s, \"-N\", \"raco\", \"-l-\", \"raco\", \"setup\",
-             \"--system\", \"--no-user\", \"--reset-cache\", \"-D\", \"--no-pkg-deps\", \"--no-launcher\"
-    end
-  end
-
-  def preserve_compiled_cache_dir?(path)
-    path = Pathname(path).cleanpath
-    preserved_roots = [system_cache_root].map(&:cleanpath)
-    preserved_roots.any? do |root|
-      path == root || path.to_s.start_with?(\"#{{root}}/\") || root.to_s.start_with?(\"#{{path}}/\")
-    end
-  end
-
-  def remove_precompiled_cache
-    Dir[\"{rb-prefix}/**/compiled\"].sort_by(&:length).reverse_each do |dir|
-      next if preserve_compiled_cache_dir?(dir)
-      next if dir.end_with?(\"/info-domain/compiled\")
-
-      rm_r dir
     end
   end
 
@@ -8753,7 +8733,13 @@ information.
     assert_match \"{version}\", shell_output(\"{rb-bin}/racket -e '(displayln (version))'\"){(if (cfg-with-docs? c) (formula-docs-test-content rb-bin) "")}
     output = shell_output(\"{rb-bin}/racket -e '(require racket/pvector) (displayln (pvector->list (pvector 1 2 3)))'\")
     assert_match \"(1 2 3)\", output
-    assert system_cache_populated?, \"system compiled cache is empty\"
+    system_cache_roots = [
+      prefix/\"var/cache/racket/compiled{rb-share}/racket/collects\",
+      prefix/\"var/cache/racket/compiled{rb-share}/racket/pkgs\",
+    ]
+    system_cache_roots.each do |root|
+      refute_empty Dir[\"{rb-root}/**/compiled/*.zo\"], \"system compiled cache is empty: {rb-root}\"
+    end
 
     empty_home = testpath/\"empty-home\"
     empty_home.mkpath
@@ -8763,7 +8749,8 @@ information.
     )
     assert_match \"brew-empty-home-ok\", output
 
-    (testpath/\"interactive-packages.rkt\").write <<~RACKET
+    interactive_packages = testpath/\"interactive-packages.rkt\"
+    interactive_packages.write <<~RACKET
       #lang racket/base
       (for ([p '((\"main.rkt\" \"xrepl\")
                  (\"main.rkt\" \"expeditor\")
@@ -12537,19 +12524,18 @@ end
                                  "interactive-packages-ok"
 	                                 "compiled-file-cache-roots"
 	                                 "(compiled-file-system-cache-root . \\\"#{system_cache_root}\\\")"
-		                                 "system bin/\"raco\", \"setup\", \"--no-user\", \"--no-zo\"\n    configure_racket"
-		                                 "racket_config.atomic_write content"
-		                                 "configure_racket\n    # Bottles and source builds alike"
-			                                 "system_cache_populated?"
+		                                 "system bin/\"raco\", \"setup\", \"--no-user\", \"--no-zo\"\n\n    config_entries = ["
+		                                 "racket_config.atomic_write content\n\n    # Bottles and source builds alike"
 			                                 "with_setup_bootstrap_config"
 			                                 "could not prepare Racket setup bootstrap config"
 					                                 "system bin/\"racket\", \"-U\", \"-G\", config_dir.to_s, \"-N\", \"raco\", \"-l-\", \"raco\", \"setup\",\n             \"--system\", \"--no-user\", \"--reset-cache\", \"-D\", \"--no-pkg-deps\", \"--no-launcher\""
 		                                 "system_cache_root.mkpath"
-		                                 "remove_precompiled_cache"
-                                 "preserve_compiled_cache_dir?"
+                                 "preserved_root = system_cache_root.cleanpath"
                                  "Dir[\"#{prefix}/**/compiled\"].sort_by(&:length).reverse_each"
                                  "prefix/\"var/cache/racket/compiled#{share}/racket/collects\""
-	                                 "assert system_cache_populated?"
+	                                 "refute_empty Dir[\"#{root}/**/compiled/*.zo\"]"
+                                 "interactive_packages.write <<~RACKET"
+                                 "shell_output(\"#{bin}/racket #{interactive_packages}\")"
                                  "brew-empty-home-ok"
                                  "printf 'f\\\"hi\\\""
                                  "refute_match(/no readline support/"
@@ -12557,6 +12543,12 @@ end
                                  "DYLD_PRINT_LIBRARIES=1"))])
       (check-true (string-contains? content needle) needle)
     ) ; end for formula needle
+    ;; Homebrew/SingleUseMethod (brew 7.0.21) rejects single-caller helpers
+    (for ([method (in-list '("configure_racket" "system_cache_roots" "system_cache_populated?"
+                             "setup_system_cache" "preserve_compiled_cache_dir?"
+                             "remove_precompiled_cache"))])
+      (check-false (string-contains? content (string-append "def " method)) method)
+    ) ; end for inlined methods
     (check-true (formula-version-before-sha? content))
     (check-false (string-contains? content "inreplace racket_config, prefix, opt_prefix"))
 	    (check-true (string-contains? content "content.sub!(/\\)\\s*\\z/"))

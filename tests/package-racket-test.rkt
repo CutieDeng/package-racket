@@ -653,7 +653,7 @@ actual output:
 
   (test-case "homebrew formula preserves system cache while pruning ordinary compiled dirs"
     (check-contains (file->string package-script)
-                    "preserve_compiled_cache_dir?")
+                    "preserved_root = system_cache_root.cleanpath")
     (check-contains (file->string package-script)
                     "Dir[\\\"{rb-prefix}/**/compiled\\\"].sort_by(&:length).reverse_each")
     (check-contains (file->string package-script)
