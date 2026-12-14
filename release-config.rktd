@@ -4,6 +4,7 @@
       (deb-repo . "CutieDeng/deb-racket")
       (rpm-repo . "CutieDeng/rpm-racket")
       (windows-repo . "CutieDeng/win-racket")
+      (windows-release . #f)
       (bottle-root-base . "https://github.com/CutieDeng/homebrew-racket/releases/download")
       (bootstrap-formula . "cutiedeng/racket/racket@9")
       (runner . "ubuntu-24.04")

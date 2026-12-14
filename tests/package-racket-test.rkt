@@ -585,6 +585,45 @@ actual output:
         (check-not-equal? exit-code 0)
         (check-contains (combined-output out3 err3) "without generated marker"))))
 
+  (test-case "release-ci leaves win-racket out when windows-release is #f"
+    (with-temp-dir
+      (lambda (dir)
+        (define root (make-fake-racket-root! dir))
+        (define base-config (read-config (build-path package-root "release-config.rktd")))
+        (define (generate windows-release)
+          (define ci-root (build-path dir (format "ci-~a" windows-release)))
+          (make-directory* ci-root)
+          (define config-path (build-path dir (format "release-config-~a.rktd" windows-release)))
+          (write-text! config-path
+                       (format "~s\n" (hash-set base-config 'windows-release windows-release)))
+          (run-package/success (list "--target" "release-ci"
+                                     "--release-config" (path-arg config-path)
+                                     "--notify-root" (path-arg root)
+                                     "--release-ci-root" (path-arg ci-root)
+                                     "--artifact-dir" (path-arg (build-path dir "art"))))
+          (file->string (build-path ci-root ".github" "workflows" "release.yml")))
+        (define without (generate #f))
+        (check-false (string-contains? without "win-racket"))
+        (check-false (string-contains? without "windows-portable-ci"))
+        (check-contains without "for dir in cutiedeng/homebrew-racket deb-racket rpm-racket; do")
+        (check-contains without "--target rpm-ci \\")
+        (define with (generate #t))
+        (check-contains with "- name: Checkout win-racket")
+        (check-contains with "--target rpm-ci --target windows-portable-ci \\")
+        (check-contains with "--windows-repo-root ../win-racket \\")
+        (check-contains with "for dir in cutiedeng/homebrew-racket deb-racket rpm-racket win-racket; do")
+        ;; a non-boolean value is refused
+        (define bad-path (build-path dir "release-config-bad.rktd"))
+        (write-text! bad-path (format "~s\n" (hash-set base-config 'windows-release "no")))
+        (define-values (exit-code out err)
+          (run-package (list "--target" "release-ci"
+                             "--release-config" (path-arg bad-path)
+                             "--notify-root" (path-arg root)
+                             "--release-ci-root" (path-arg (build-path dir "ci-#f"))
+                             "--artifact-dir" (path-arg (build-path dir "art")))))
+        (check-not-equal? exit-code 0)
+        (check-contains (combined-output out err) "windows-release must be #t or #f"))))
+
   (test-case "production packaging revisions stay synchronized"
     ;; the release number is the last component of formula-version; every
     ;; other config must agree with it (release-plan keeps them so)
