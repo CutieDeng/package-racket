@@ -2266,6 +2266,13 @@ printf 'Validated DEB: %s\\n' \"$DEB_PATH\"
   ) ; end let source path
 ) ; end define rpm-source-sha256/local
 
+;; bare package names only: each entry becomes a `Requires:` line and an
+;; argument of the image's `dnf install`.
+;; the spec's explicit runtime Requires (libedit is loaded with dlopen, so
+;; rpm's ELF dependency generator does not find it); the dependency images
+;; preinstall them so that installing the built RPM needs no repository
+(define rpm-runtime-requires '("libedit"))
+
 (define (rpm-spec-content c [source-url (formula-source-url c)]
                           [source-sha256 (rpm-source-sha256/local c)]
                           [cache-mode rpm-default-cache-mode])
@@ -2293,8 +2300,7 @@ BuildRequires: openssl-devel
 BuildRequires: perl
 BuildRequires: sqlite-devel
 BuildRequires: zlib-devel
-Requires: libedit
-# The distribution's own Racket packages install under the same
+{(string-append* (for/list ([r (in-list rpm-runtime-requires)]) (string-append "Requires: " r "\n")))}# The distribution's own Racket packages install under the same
 # /usr/share/racket tree; declare the conflict so that dnf reports it
 # instead of a file-level clash (Fedora 41: racket-8.15 racket-minimal
 # racket-collects racket-pkgs).
@@ -4313,10 +4319,15 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
 
 (define rpm-ci-transaction-packages '("createrepo_c" "findutils" "rpm-build"))
 
+;; written by the image recipe; its presence tells the smoke and transaction
+;; steps that the runtime Requires are preinstalled
+(define rpm-ci-image-marker "/etc/rpm-racket-deps-image")
+
 ;; the Dockerfile step that installs $PACKAGES; part of the image tag hash,
 ;; so changing it builds new images without an epoch bump
 (define rpm-ci-image-run
-  "RUN set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; for attempt in 1 2 3; do if $pm -y install $PACKAGES; then break; fi; if [ \"$attempt\" = 3 ]; then exit 1; fi; $pm clean all; sleep $((attempt * 15)); done; $pm clean all")
+  (string-append
+   "RUN set -eu; if command -v dnf >/dev/null 2>&1; then pm=dnf; else pm=yum; fi; for attempt in 1 2 3; do if $pm -y install $PACKAGES; then break; fi; if [ \"$attempt\" = 3 ]; then exit 1; fi; $pm clean all; sleep $((attempt * 15)); done; $pm clean all; echo $PACKAGES > " rpm-ci-image-marker))
 
 (define (rpm-ci-dependency-image-config config)
   (begin
@@ -4346,11 +4357,48 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
   ) ; end begin rpm-ci-dependency-image-config
 ) ; end define rpm-ci-dependency-image-config
 
-;; packages baked into a target's image: the build set plus what the
-;; transaction job installs, sorted and without duplicates
+;; packages baked into a target's image: the build set, what the
+;; transaction job installs and the RPM's runtime Requires, sorted and
+;; without duplicates
 (define (rpm-ci-image-packages target)
-  (sort (remove-duplicates (append (hash-ref target 'setup-packages) rpm-ci-transaction-packages))
+  (sort (remove-duplicates (append (hash-ref target 'setup-packages)
+                                   rpm-ci-transaction-packages
+                                   rpm-runtime-requires))
         string<?))
+
+;; shell function for the smoke and transaction steps (after pm is set).
+;; In a dependency image (marker written by rpm-ci-image-run) the runtime
+;; Requires are preinstalled, so the built RPM installs with every
+;; repository disabled: with them enabled dnf first downloads the
+;; distribution metadata, which took 24-41 min from the openEuler mirror
+;; (rc run 49242466767).  The marker lists the image's packages; if one is
+;; missing, or the offline install fails to resolve, the install falls back
+;; to the repositories with a warning annotation (the package set in the
+;; image is then stale, the job slow but still correct).  An offline
+;; attempt that failed after changing the installed set is an error, not
+;; a fallback: the retry would find the package installed and exit 0.
+;; Rows without an image always use the repositories.
+(define rpm-ci-install-local-function
+  (string-append
+   "          install_local_rpms() {
+            local before
+            # shellcheck disable=SC2046
+            if [ -e " rpm-ci-image-marker " ] && rpm -q --whatprovides $(cat " rpm-ci-image-marker ") >/dev/null; then
+              before=$(rpm -qa | sort)
+              if $pm -y --disablerepo='*' install \"$@\"; then
+                return 0
+              fi
+              if [ \"$(rpm -qa | sort)\" != \"$before\" ]; then
+                echo \"offline install of $* failed after changing the installed packages\"
+                return 1
+              fi
+              echo \"::warning::offline install of $* failed in the dependency image; retrying with the distribution repositories\"
+            elif [ -e " rpm-ci-image-marker " ]; then
+              echo \"::warning::the dependency image lacks packages it lists in " rpm-ci-image-marker "; installing from the distribution repositories\"
+            fi
+            $pm -y install \"$@\"
+          }
+"))
 
 (define (rpm-ci-image-ref image-config target)
   (begin
@@ -4592,7 +4640,7 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             echo 'dnf or yum is required for RPM install smoke test'
             exit 1
           fi
-          $pm -y install \"${{rpm_files[0]}}\"
+{rpm-ci-install-local-function}          install_local_rpms \"${{rpm_files[0]}}\"
           rpm -qa | grep -Ei '^(libedit|libedit-devel|editline)' || true
           immutable_cache_root=\"{(cfg-prefix c)}/lib/racket/$PACKAGE_VERSION/compiled-cache\"
           dynamic_cache_root=\"/var/cache/racket/$PACKAGE_VERSION/compiled\"
@@ -4889,7 +4937,7 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             echo 'dnf or yum is required for RPM transaction tests'
             exit 1
           fi
-          transaction_repo=\"$GITHUB_WORKSPACE/transaction-repo\"
+{rpm-ci-install-local-function}          transaction_repo=\"$GITHUB_WORKSPACE/transaction-repo\"
           mkdir -p \"$transaction_repo/cached\" \"$transaction_repo/postinstall\"
           cp \"$cached_rpm\" \"$transaction_repo/cached/\"
           cp \"$postinstall_rpm\" \"$transaction_repo/postinstall/\"
@@ -4942,7 +4990,7 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
           rpm -q racket9-cached
           mkdir -p /var/cache/racket/compiled
           touch /var/cache/racket/compiled/legacy-sentinel
-          $pm -y install \"$postinstall_rpm\"
+          install_local_rpms \"$postinstall_rpm\"
           [ ! -e \"/root/.local/share/racket/$PACKAGE_VERSION\" ] || {{ echo 'postinstall transaction created a root addon tree'; exit 1; }}
           if [ -n \"${{HOME:-}}\" ]; then
             [ ! -e \"$HOME/.local/share/racket/$PACKAGE_VERSION\" ] || {{ echo 'postinstall transaction created a HOME addon tree'; exit 1; }}
@@ -5301,7 +5349,9 @@ jobs:
                                  "Release assets after upload"
                                  "dnf-command(config-manager)"
                                  "config-manager --set-enabled crb"
-                                 "$pm -y install \"${rpm_files[0]}\""
+                                 "install_local_rpms \"${rpm_files[0]}\""
+                                 "install_local_rpms \"$postinstall_rpm\""
+                                 rpm-ci-install-local-function
                                  "rpm -qa | grep -Ei"
                                  "selected compiled cache is empty after RPM install"
                                  "runtime-keyed collects cache is empty after RPM install"
@@ -5370,6 +5420,12 @@ jobs:
         ) ; end unless plain job needle
       ) ; end for plain job needle
     ) ; end when plain rows
+    ;; every install of a built RPM goes through install_local_rpms
+    (for ([bypass (in-list '("$pm -y install \"${rpm_files" "$pm -y install \"$postinstall_rpm"))])
+      (when (string-contains? content bypass)
+        (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow installs a built RPM without install_local_rpms: {bypass}")
+      ) ; end when bypass
+    ) ; end for bypass
     ;; GitHub rejects the whole job when a credentials value is empty
     (for ([stale (in-list '("matrix.ghcr" "|| ''"))])
       (when (string-contains? content stale)
@@ -5387,7 +5443,8 @@ jobs:
                                    "      packages: write\n"
                                    "      packages: read\n"
                                    "      credentials:\n        username: ${{ github.actor }}\n"
-                                   "rpm -q --whatprovides"))])
+                                   "rpm -q --whatprovides"
+                                   (shell-single-quoted rpm-ci-image-run)))])
         (unless (string-contains? content needle)
           (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow missing image plumbing: {needle}")
         ) ; end unless image needle
@@ -13193,6 +13250,18 @@ end
     (define all-image (rpm-ci-workflow-content (test-cfg) all-image-config))
     (check-false (string-contains? all-image "  build-rpm:\n"))
     (check-true (string-contains? all-image "  build-rpm-ghcr:\n"))
+    ;; the validator rejects an install site that bypasses the helper
+    (let ([path (make-temporary-file "rpm-ci-workflow-~a.yml")]
+          [bypassed (string-replace with "install_local_rpms \"${rpm_files[0]}\"" "$pm -y install \"${rpm_files[0]}\"" #:all? #f)])
+      (dynamic-wind
+       void
+       (lambda ()
+         (call-with-output-file path #:exists 'truncate (lambda (o) (write-string bypassed o)))
+         (check-exn #rx"without install_local_rpms"
+                    (lambda () (validate-rpm-ci-workflow! (test-cfg) image-config path))))
+       (lambda () (delete-file path))))
+    (check-true (string-contains? with "rpm -q --whatprovides $(cat /etc/rpm-racket-deps-image) >/dev/null; then"))
+    (check-true (string-contains? with "failed after changing the installed packages"))
     (for ([config (in-list (list image-config all-image-config))]
           [content (in-list (list with all-image))])
       (define path (make-temporary-file "rpm-ci-workflow-~a.yml"))
@@ -13208,8 +13277,20 @@ end
     ;; one build row (both cache modes) and one transaction row
     (check-equal? (length (regexp-match* (regexp-quote f"container: '{ref}'") with)) 2)
     (check-true (string-contains? with f"- image: '{ref}'\n            base: 'openeuler/openeuler:24.03-lts'"))
-    ;; the image carries the transaction packages too
-    (check-true (string-contains? with "packages: 'createrepo_c findutils gcc make rpm-build'"))
+    ;; the image carries the transaction packages and the runtime Requires too
+    (check-true (string-contains? with "packages: 'createrepo_c findutils gcc libedit make rpm-build'"))
+    ;; the recipe writes the marker the install helper looks for; in the
+    ;; image the built RPM installs with every repository disabled, and
+    ;; both install sites go through the helper in every job
+    (check-true (string-contains? with "$pm clean all; echo $PACKAGES > /etc/rpm-racket-deps-image'"))
+    (check-true (string-contains? with "              before=$(rpm -qa | sort)\n              if $pm -y --disablerepo='*' install \"$@\"; then\n"))
+    (check-true (string-contains? with "::warning::offline install of"))
+    (for ([id (in-list '("build-rpm" "build-rpm-ghcr"))])
+      (check-equal? (length (regexp-match* #rx"install_local_rpms \"\\${rpm_files\\[0\\]}\"" (job-text with id))) 2))
+    (check-false (regexp-match? #rx"\\$pm -y install \"(\\${rpm_files|\\$postinstall_rpm)" with))
+    (check-equal? (length (regexp-match* #rx"install_local_rpms \"\\$postinstall_rpm\"" with)) 2)
+    ;; the spec's Requires come from the same list
+    (check-true (string-contains? (rpm-spec-content (test-cfg)) "\nRequires: libedit\n"))
     ;; the tag follows the package set and the epoch
     (define (ref-of config)
       (rpm-ci-image-ref (rpm-ci-dependency-image-config config)
