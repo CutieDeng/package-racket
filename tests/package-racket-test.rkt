@@ -1098,6 +1098,9 @@ actual output:
        (check-not-contains (file->string build-script) "OTHER_RACKET_PACKAGE=")
        (check-contains (file->string build-script) "rm -rf /var/cache/racket/compiled")
        (check-contains (file->string verify-script) "dpkg-deb --field")
+       ;; the verifier compares the whole Conflicts field the build script writes
+       (check-contains (file->string verify-script)
+                       "[ \"$conflicts\" = \"$LEGACY_CACHED_PACKAGE_NAME, racket, racket-common\" ]")
        (check-contains (file->string verify-script) "dpkg-deb --ctrl-tarfile")
        (check-contains (file->string verify-script) "DEB postinst does not build the system compiled cache")
        (check-contains (file->string verify-script) "DEB prerm does not delete the system compiled cache")
