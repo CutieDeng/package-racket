@@ -4407,7 +4407,6 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             package_name: {(yaml-single-quote (hash-ref target 'package-name))}
             runner: {(yaml-single-quote (hash-ref target 'runner))}
             container: {(yaml-single-quote (rpm-ci-target-container target))}
-            ghcr: {(if (hash-ref target 'image #f) "true" "false")}
             jobs: {(number->string (hash-ref target 'jobs))}
             artifact_name: {(yaml-single-quote (rpm-ci-target-artifact-name artifact-prefix target))}
             setup_packages: {(yaml-single-quote packages)}
@@ -4442,7 +4441,6 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             package_name: {(yaml-single-quote package-name)}
             runner: {(yaml-single-quote (hash-ref base 'runner))}
             container: {(yaml-single-quote (rpm-ci-target-container base))}
-            ghcr: {(if (hash-ref base 'image #f) "true" "false")}
             jobs: {(number->string (hash-ref base 'jobs))}
             artifact_cached: {(yaml-single-quote (rpm-ci-target-artifact-name artifact-prefix (car modes)))}
             artifact_postinstall: {(yaml-single-quote (rpm-ci-target-artifact-name artifact-prefix (cadr modes)))}
@@ -4462,7 +4460,6 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
             rpm_arch: {(yaml-single-quote (hash-ref target 'rpm-arch))}
             runner: {(yaml-single-quote (hash-ref target 'runner))}
             container: {(yaml-single-quote (rpm-ci-target-container target))}
-            ghcr: {(if (hash-ref target 'image #f) "true" "false")}
 "
    ) ; end for/list transaction target
   ) ; end apply transaction matrix lines
@@ -4482,21 +4479,20 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
     (define image-matrix-packages "${{ matrix.packages }}")
     (define github-actor "${{ github.actor }}")
     (define registry-token "${{ secrets.GITHUB_TOKEN }}")
-    ;; container jobs log in to ghcr only for rows whose image is there;
-    ;; empty credentials make the runner skip the login (Docker Hub rows)
+    ;; rows on a dependency image run in separate -ghcr jobs that log in
+    ;; to ghcr; GitHub rejects an empty credentials value, so the other
+    ;; rows' jobs carry no credentials key at all
     (define container-credentials
-      (if images?
-          "      credentials:
-        username: ${{ matrix.ghcr && github.actor || '' }}
-        password: ${{ matrix.ghcr && secrets.GITHUB_TOKEN || '' }}
-"
-          ""))
-    (define packages-read (if images? "      packages: read\n" ""))
+      "      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+")
+    (define packages-read "      packages: read\n")
     ;; with a status function the build rows still run when an image job
     ;; failed: rows on that image fail at the container pull, the others
     ;; build as before (publish still needs every row)
     (define build-needs
-      (if images? "    needs: dependency-images\n    if: ${{ !cancelled() }}\n" ""))
+      "    needs: dependency-images\n    if: ${{ !cancelled() }}\n")
     (define dependency-images-job
       (if images?
           f"  dependency-images:
@@ -4731,39 +4727,20 @@ printf 'Validated RPM: %s\\n' \"$RPM_PATH\"
 "
        (mode-smoke-and-upload "cached")
        (mode-smoke-and-upload "postinstall")))
-    f"{(generated-rpm-code-notice "#")}name: rpm build and release
-
-on:
-  push:
-    branches:
-      - main
-      - rc
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: rpm-build-and-release-{github-ref}
-  # a newer push supersedes a run still building the previous state;
-  # without this a job hung in dependency installation blocks every
-  # later release (release-9.3.13 and 9.3.14 queued behind one for hours)
-  cancel-in-progress: true
-
-jobs:
-{dependency-images-job}  build-rpm:
+    (define (rpm-build-job job-id ghcr? group-bases group-targets)
+      f"  {job-id}:
     name: build {matrix-system} {matrix-arch}
     strategy:
       fail-fast: false
       matrix:
         include:
-{(rpm-ci-pair-matrix-lines artifact-prefix base-targets targets)}    runs-on: {matrix-runner}
-{build-needs}    container:
+{(rpm-ci-pair-matrix-lines artifact-prefix group-bases group-targets)}    runs-on: {matrix-runner}
+{(if ghcr? build-needs "")}    container:
       image: {matrix-container}
       options: --user root
-{container-credentials}    permissions:
+{(if ghcr? container-credentials "")}    permissions:
       contents: read
-{packages-read}    steps:
+{(if ghcr? packages-read "")}    steps:
       - name: Checkout rpm-racket
         uses: actions/checkout@v6
 
@@ -4848,21 +4825,23 @@ jobs:
           }}
           install_with_retry $packages
 
-{build-steps}  test-rpm-transactions:
+")
+    (define (rpm-transaction-job job-id build-job-id ghcr? group-bases)
+      f"  {job-id}:
     name: transactions {matrix-system} {matrix-arch}
-    needs: build-rpm
+    needs: {build-job-id}
     strategy:
       fail-fast: false
       matrix:
         include:
-{(rpm-ci-transaction-matrix-lines base-targets)}    runs-on: {matrix-runner}
+{(rpm-ci-transaction-matrix-lines group-bases)}    runs-on: {matrix-runner}
     container:
       image: {matrix-container}
       options: --user root
-{container-credentials}    permissions:
+{(if ghcr? container-credentials "")}    permissions:
       actions: read
       contents: read
-{packages-read}    steps:
+{(if ghcr? packages-read "")}    steps:
       - name: Download both cache modes
         uses: actions/download-artifact@v6
         with:
@@ -5001,13 +4980,62 @@ jobs:
           rpm -e \"$PACKAGE_NAME\"
           [ ! -e \"$dynamic_cache_root\" ] || {{ echo 'final erase left dynamic cache'; exit 1; }}
           [ ! -e \"$immutable_cache_root\" ] || {{ echo 'final erase left immutable cache'; exit 1; }}
+")
+    ;; (job suffix, ghcr?) groups; a group without rows gets no jobs
+    (define job-groups
+      (for*/list ([ghcr? (in-list '(#f #t))]
+                  [group-bases (in-value (filter (lambda (t) (eq? ghcr? (and (hash-ref t 'image #f) #t)))
+                                                 base-targets))]
+                  #:unless (null? group-bases))
+        (define ids (map (lambda (t) (hash-ref t 'id)) group-bases))
+        (define group-targets
+          (filter (lambda (t)
+                    (for/or ([id (in-list ids)])
+                      (string-prefix? (hash-ref t 'id) (string-append id "-"))))
+                  targets))
+        (define suffix (if ghcr? "-ghcr" ""))
+        (list (string-append "build-rpm" suffix)
+              (string-append "test-rpm-transactions" suffix)
+              ghcr? group-bases group-targets)
+      ) ; end for*/list job groups
+    ) ; end define job-groups
+    (define build-and-transaction-jobs
+      (string-join
+       (for/list ([g (in-list job-groups)])
+         (define-values (build-id trans-id ghcr? group-bases group-targets) (apply values g))
+         (string-append (rpm-build-job build-id ghcr? group-bases group-targets)
+                        build-steps
+                        (rpm-transaction-job trans-id build-id ghcr? group-bases)))
+       "\n"))
+    (define publish-needs
+      (apply string-append
+             (for*/list ([g (in-list job-groups)] [id (in-list (list (car g) (cadr g)))])
+               (string-append "      - " id "\n"))))
+    f"{(generated-rpm-code-notice "#")}name: rpm build and release
 
+on:
+  push:
+    branches:
+      - main
+      - rc
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rpm-build-and-release-{github-ref}
+  # a newer push supersedes a run still building the previous state;
+  # without this a job hung in dependency installation blocks every
+  # later release (release-9.3.13 and 9.3.14 queued behind one for hours)
+  cancel-in-progress: true
+
+jobs:
+{dependency-images-job}{build-and-transaction-jobs}
   publish-rpm:
     if: github.ref == 'refs/heads/main'
     needs:
-      - build-rpm
-      - test-rpm-transactions
-    runs-on: ubuntu-24.04
+{publish-needs}    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: write
@@ -5227,8 +5255,6 @@ jobs:
                                  generated-rpm-repo-notice-marker
                                  "push:"
                                  "workflow_dispatch:"
-                                 "build-rpm:"
-                                 "test-rpm-transactions:"
                                  "publish-rpm:"
                                  "      - rc\n"
                                  "    if: github.ref == 'refs/heads/main'\n"
@@ -5328,12 +5354,39 @@ jobs:
         ) ; end unless workflow contains target needle
       ) ; end for target needle
     ) ; end for target
+    ;; rows without a dependency image run in the plain jobs; a config
+    ;; with every row on an image has none
+    (define plain-rows?
+      (for/or ([t (in-list (rpm-ci-attach-images (rpm-ci-dependency-image-config config)
+                                                 (rpm-ci-normalized-targets config)))])
+        (not (hash-ref t 'image #f))))
+    (when plain-rows?
+      (for ([needle (in-list (list "  build-rpm:\n"
+                                   "  test-rpm-transactions:\n"
+                                   "      - build-rpm\n"
+                                   "      - test-rpm-transactions\n"))])
+        (unless (string-contains? content needle)
+          (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow missing plain job: {needle}")
+        ) ; end unless plain job needle
+      ) ; end for plain job needle
+    ) ; end when plain rows
+    ;; GitHub rejects the whole job when a credentials value is empty
+    (for ([stale (in-list '("matrix.ghcr" "|| ''"))])
+      (when (string-contains? content stale)
+        (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow has per-row registry credentials: {stale}")
+      ) ; end when per-row credentials
+    ) ; end for per-row credentials
     (when (rpm-ci-dependency-image-config config)
       (for ([needle (in-list (list "  dependency-images:\n"
+                                   "  build-rpm-ghcr:\n"
+                                   "  test-rpm-transactions-ghcr:\n"
+                                   "    needs: build-rpm-ghcr\n"
+                                   "      - build-rpm-ghcr\n"
+                                   "      - test-rpm-transactions-ghcr\n"
                                    "    needs: dependency-images\n"
                                    "      packages: write\n"
                                    "      packages: read\n"
-                                   "      credentials:\n"
+                                   "      credentials:\n        username: ${{ github.actor }}\n"
                                    "rpm -q --whatprovides"))])
         (unless (string-contains? content needle)
           (raise-user-error 'validate-rpm-ci-workflow! "~a" f"RPM CI workflow missing image plumbing: {needle}")
@@ -13116,13 +13169,45 @@ end
     (check-true (string-contains? with "  dependency-images:\n"))
     (check-true (string-contains? with "    needs: dependency-images\n"))
     (check-true (string-contains? with "      packages: write\n"))
-    (check-true (string-contains? with "username: ${{ matrix.ghcr && github.actor || '' }}"))
+    ;; image rows run in -ghcr jobs with credentials; the other rows'
+    ;; jobs have no credentials key (GitHub rejects empty values) and do
+    ;; not wait for the image job
+    (check-true (string-contains? with "  build-rpm-ghcr:\n"))
+    (check-true (string-contains? with "  test-rpm-transactions-ghcr:\n    name: transactions ${{ matrix.rpm_system }} ${{ matrix.rpm_arch }}\n    needs: build-rpm-ghcr\n"))
+    (check-true (string-contains? with "    needs:\n      - build-rpm\n      - test-rpm-transactions\n      - build-rpm-ghcr\n      - test-rpm-transactions-ghcr\n"))
+    (check-equal? (length (regexp-match* #rx"      credentials:\n        username: \\${{ github.actor }}\n" with)) 2)
+    (check-equal? (length (regexp-match* #rx"    needs: dependency-images\n" with)) 1)
+    (check-false (string-contains? with "matrix.ghcr"))
+    (define (job-text content id)
+      (cadr (regexp-match (pregexp (string-append "\n  " (regexp-quote id) ":\n(.*?)\n  [a-z-]+:\n")) content)))
+    (check-false (string-contains? (job-text with "build-rpm") "credentials:"))
+    (check-false (string-contains? (job-text with "build-rpm") "needs:"))
+    (check-true (string-contains? (job-text with "build-rpm") "container: 'fedora:44'"))
+    (check-false (string-contains? (job-text with "build-rpm") ref))
+    (check-false (string-contains? (job-text with "test-rpm-transactions") "credentials:"))
+    (check-true (string-contains? (job-text with "test-rpm-transactions-ghcr") "credentials:"))
+    ;; the validator accepts what the generator writes, also when every
+    ;; row is on an image and there are no plain jobs
+    (define all-image-config
+      (hash-set image-config 'targets (list (list-ref (hash-ref image-config 'targets) 1))))
+    (define all-image (rpm-ci-workflow-content (test-cfg) all-image-config))
+    (check-false (string-contains? all-image "  build-rpm:\n"))
+    (check-true (string-contains? all-image "  build-rpm-ghcr:\n"))
+    (for ([config (in-list (list image-config all-image-config))]
+          [content (in-list (list with all-image))])
+      (define path (make-temporary-file "rpm-ci-workflow-~a.yml"))
+      (dynamic-wind
+       void
+       (lambda ()
+         (call-with-output-file path #:exists 'truncate (lambda (o) (write-string content o)))
+         (check-not-exn (lambda () (validate-rpm-ci-workflow! (test-cfg) config path))))
+       (lambda () (delete-file path))))
+    (check-true (string-contains? (job-text with "build-rpm-ghcr") f"container: '{ref}'"))
     ;; the build and transaction rows of the listed system use the image,
     ;; the image row records its base; fedora keeps its base container
     ;; one build row (both cache modes) and one transaction row
     (check-equal? (length (regexp-match* (regexp-quote f"container: '{ref}'") with)) 2)
     (check-true (string-contains? with f"- image: '{ref}'\n            base: 'openeuler/openeuler:24.03-lts'"))
-    (check-true (string-contains? with "container: 'fedora:44'\n            ghcr: false"))
     ;; the image carries the transaction packages too
     (check-true (string-contains? with "packages: 'createrepo_c findutils gcc make rpm-build'"))
     ;; the tag follows the package set and the epoch
