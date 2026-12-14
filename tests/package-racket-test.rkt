@@ -573,7 +573,11 @@ actual output:
         (check-contains release-text (string-append "secrets." (hash-ref release-config 'push-token-secret)))
         (check-contains release-text "--target release-plan")
         (check-contains release-text "--create-release")
-        (check-contains release-text "if: needs.plan.outputs.kind != 'rc'")
+        ;; rc regenerates the downstream repositories and pushes them to `rc`
+        (check-not-contains release-text "if: needs.plan.outputs.kind != 'rc'")
+        (check-contains release-text "if [ \"$KIND\" = rc ]; then branch=rc; push_flags=(--force); fi")
+        (check-contains release-text "push \"${push_flags[@]}\" origin \"HEAD:$branch\"")
+        (check-contains release-text "if: steps.plan.outputs.kind != 'rc'")
         (check-contains notify-text (hash-ref release-config 'package-repo))
         (check-contains notify-text (string-append "secrets." (hash-ref release-config 'dispatch-token-secret)))
         ;; regenerating over generated files is allowed and idempotent
@@ -1101,6 +1105,17 @@ actual output:
        ;; the verifier compares the whole Conflicts field the build script writes
        (check-contains (file->string verify-script)
                        "[ \"$conflicts\" = \"$LEGACY_CACHED_PACKAGE_NAME, racket, racket-common\" ]")
+       ;; writer and checker must agree: every relation field the build script
+       ;; writes into the control file is the value verify-deb.sh expects
+       ;; (release-9.3.34 failed on a Conflicts value changed in one place only)
+       (for ([field (in-list '("Conflicts" "Replaces" "Provides"))])
+         (define written
+           (regexp-match (pregexp (string-append "(?m:^" field ": (.*)$)"))
+                         (file->string build-script)))
+         (check-true (and written #t) field)
+         (when written
+           (check-contains (file->string verify-script)
+                           (format "[ \"$~a\" = \"~a\" ]" (string-downcase field) (cadr written)))))
        (check-contains (file->string verify-script) "dpkg-deb --ctrl-tarfile")
        (check-contains (file->string verify-script) "DEB postinst does not build the system compiled cache")
        (check-contains (file->string verify-script) "DEB prerm does not delete the system compiled cache")

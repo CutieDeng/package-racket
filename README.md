@@ -20,8 +20,10 @@ packaging flows:
   `.github/workflows/notify-packaging.yml` for the Racket repository named by
   `--notify-root` (a `release-*` tag push sends a `repository_dispatch` here).
   Repositories, runner, bootstrap formula and secret names come from
-  `release-config.rktd`. A release candidate tag runs only the source part and
-  marks the GitHub release as a prerelease.
+  `release-config.rktd`. A release candidate tag marks the GitHub release as
+  a prerelease and force-pushes the regenerated tap, deb-racket and
+  rpm-racket to their `rc` branch: their workflows build and test the
+  candidate there and publish only from `main`.
 - `brew`: creates the Homebrew source `.tgz`, generates a staged
   `brew/Formula/racket@9.rb`, validates it, then replaces the formula in the
   Homebrew tap at the end of a successful script run unless disabled.

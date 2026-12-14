@@ -4316,6 +4316,7 @@ on:
   push:
     branches:
       - main
+      - rc
   workflow_dispatch:
 
 permissions:
@@ -4683,6 +4684,7 @@ jobs:
           [ ! -e \"$immutable_cache_root\" ] || {{ echo 'final erase left immutable cache'; exit 1; }}
 
   publish-rpm:
+    if: github.ref == 'refs/heads/main'
     needs:
       - build-rpm
       - test-rpm-transactions
@@ -4835,6 +4837,7 @@ jobs:
           diff -u \"$expected_assets\" \"$actual_assets\"
 
   deploy-rpm-repository:
+    if: github.ref == 'refs/heads/main'
     needs: publish-rpm
     runs-on: ubuntu-24.04
     permissions:
@@ -4863,6 +4866,37 @@ jobs:
   ) ; end begin assert-rpm-ci-workflow-replaceable!
 ) ; end define assert-rpm-ci-workflow-replaceable!
 
+(define main-ref-gate "github.ref == 'refs/heads/main'")
+
+;; The body of job `job` in a generated workflow: the lines after
+;; `  job:` up to the next two-space-indented key.
+(define (workflow-job-text who content job)
+  (begin
+    (define start
+      (regexp-match-positions (pregexp (string-append "(?m:^  " (regexp-quote job) ":$)")) content))
+    (unless start
+      (raise-user-error who "~a" f"workflow has no job {job}")
+    ) ; end unless job found
+    (define body-start (cdar start))
+    (define next (regexp-match-positions #px"(?m:^  [A-Za-z0-9_-]+:$)" content body-start))
+    (substring content body-start (if next (caar next) (string-length content)))
+  ) ; end begin workflow-job-text
+) ; end define workflow-job-text
+
+;; Downstream workflows also run on the `rc` branch; every job that
+;; publishes must carry its own `if:` that admits only refs/heads/main,
+;; or a candidate would create the final release tag early.
+(define (assert-jobs-gated-to-main! who content jobs)
+  (for ([job (in-list jobs)])
+    (define body (workflow-job-text who content job))
+    (unless (for/or ([line (in-list (string-split body "\n"))])
+              (and (regexp-match? #px"^    if: " line)
+                   (string-contains? line main-ref-gate)))
+      (raise-user-error who "~a" f"job {job} is not gated to refs/heads/main")
+    ) ; end unless job gated
+  ) ; end for publishing job
+) ; end define assert-jobs-gated-to-main!
+
 (define (validate-rpm-ci-workflow! c config path)
   (begin
     (validate-yaml! c path)
@@ -4877,6 +4911,8 @@ jobs:
                                  "build-rpm:"
                                  "test-rpm-transactions:"
                                  "publish-rpm:"
+                                 "      - rc\n"
+                                 "    if: github.ref == 'refs/heads/main'\n"
                                  "deploy-rpm-repository:"
                                  "scripts/build-rpm.sh"
                                  "scripts/verify-rpm.sh"
@@ -4971,6 +5007,8 @@ jobs:
         ) ; end unless workflow contains target needle
       ) ; end for target needle
     ) ; end for target
+    (assert-jobs-gated-to-main! 'validate-rpm-ci-workflow! content
+                                '("publish-rpm" "deploy-rpm-repository"))
     (when (string-contains? content "${ matrix")
       (raise-user-error 'validate-rpm-ci-workflow!
                         "RPM CI workflow contains a malformed GitHub expression"))
@@ -5230,6 +5268,7 @@ on:
   push:
     branches:
       - main
+      - rc
   workflow_dispatch:
 
 permissions:
@@ -5348,6 +5387,7 @@ jobs:
           if-no-files-found: error
 
   publish-deb:
+    if: github.ref == 'refs/heads/main'
     needs: build-deb
     runs-on: ubuntu-24.04
     permissions:
@@ -5434,6 +5474,8 @@ jobs:
                                  generated-deb-repo-notice-marker
                                  "build-deb:"
                                  "publish-deb:"
+                                 "      - rc\n"
+                                 "    if: github.ref == 'refs/heads/main'\n"
                                  "scripts/build-deb.sh"
                                  "scripts/verify-deb.sh"
                                  "cache_mode:"
@@ -5477,6 +5519,7 @@ jobs:
         ) ; end unless workflow contains target needle
       ) ; end for target needle
     ) ; end for target
+    (assert-jobs-gated-to-main! 'validate-deb-ci-workflow! content '("publish-deb"))
   ) ; end begin validate-deb-ci-workflow!
 ) ; end define validate-deb-ci-workflow!
 
@@ -10216,6 +10259,7 @@ on:
   push:
     branches:
       - main
+      - rc
   workflow_dispatch:
 
 jobs:
@@ -10264,7 +10308,7 @@ jobs:
 
   publish-bottles:
     needs: build-bottles
-    if: {skip-bottles-if}
+    if: ({skip-bottles-if}) && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -10522,6 +10566,8 @@ jobs:
                                  "push:"
                                  "workflow_dispatch:"
                                  "build-bottles:"
+                                 "      - rc\n"
+                                 "&& github.ref == 'refs/heads/main'"
                                  "publish-bottles:"
                                  "BOTTLE_REBUILD:"
                                  "normalize_bottle_json"
@@ -10539,6 +10585,7 @@ jobs:
         (raise-user-error 'validate-publish-workflow! "~a" f"publish workflow missing: {needle}")
       ) ; end unless publish workflow needle
     ) ; end for needle
+    (assert-jobs-gated-to-main! 'validate-publish-workflow! content '("publish-bottles"))
   ) ; end begin validate-publish-workflow!
 ) ; end define validate-publish-workflow!
 
@@ -11202,7 +11249,8 @@ jobs:
 ;; release-plan: derive every version-bearing config value from one tag
 ;;
 ;;   release-X.Y.Z      a source release: source-version X.Y.Z, release 1
-;;   release-X.Y.Z-rcN  a release candidate: same values, nothing downstream
+;;   release-X.Y.Z-rcN  a release candidate: same values; downstream builds
+;;                      on the `rc` branches and publishes nothing
 ;;   pkg-X.Y.Z.N        packaging-only: the archive of release-X.Y.Z, release N
 ;;
 ;; The `release-` namespace is this fork's own; upstream Racket tags are
@@ -11573,7 +11621,6 @@ jobs:
     (define needs-formula "${{ needs.plan.outputs.formula_version }}")
     (define needs-release "${{ needs.plan.outputs.release }}")
     (define plan-not-rc "steps.plan.outputs.kind != 'rc'")
-    (define kind-not-rc "needs.plan.outputs.kind != 'rc'")
     (define export-plan
       "racket -e '(define plan (call-with-input-file \".build/release-plan.rktd\" read)) (for ([key (in-list (quote (tag kind source-version release formula-version source-release-tag rpm-release-tag bottle-root-url source-asset)))]) (printf \"~a=~a\\n\" (regexp-replace* #rx\"-\" (symbol->string key) \"_\") (hash-ref plan key)))' >> \"$GITHUB_OUTPUT\"")
     (define plan-commit-printf
@@ -11605,7 +11652,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag: release-X.Y.Z (source release), release-X.Y.Z-rcN (candidate, no downstream), pkg-X.Y.Z.N (packaging only)'
+        description: 'Release tag: release-X.Y.Z (source release), release-X.Y.Z-rcN (candidate: downstream builds on rc branches, nothing published), pkg-X.Y.Z.N (packaging only)'
         required: true
         type: string
   push:
@@ -11793,8 +11840,9 @@ jobs:
             --create-release \\
             --replace-release-asset
 
+      # rc tags regenerate too: the downstream repositories build and test
+      # the candidate from their `rc` branch and publish only from `main`
       - name: Regenerate the downstream repositories
-        if: {kind-not-rc}
         shell: bash
         working-directory: package-racket
         run: |
@@ -11816,10 +11864,14 @@ jobs:
 {windows-root-arg}            --artifact-dir artifacts
 
       - name: Push the downstream repositories
-        if: {kind-not-rc}
         shell: bash
         run: |
           set -euo pipefail
+          # a candidate goes to the `rc` branch (replacing the previous one),
+          # everything else to `main`
+          branch=main
+          push_flags=()
+          if [ \"$KIND\" = rc ]; then branch=rc; push_flags=(--force); fi
           git config --global --unset-all http.https://github.com/.extraheader || true
           git config --global user.name \"package-racket release\"
           git config --global user.email \"package-racket@users.noreply.github.com\"
@@ -11832,8 +11884,8 @@ jobs:
             files=\"$(git -C \"$dir\" diff --cached --name-only | sed 's/^/- /')\"
             {downstream-commit-printf}
             git -C \"$dir\" commit -F .git/release-commit-msg
-            git -C \"$dir\" push origin HEAD:main
-            echo \"$dir: pushed\"
+            git -C \"$dir\" push \"${{push_flags[@]}}\" origin \"HEAD:$branch\"
+            echo \"$dir: pushed to $branch\"
           done
 
       - name: Upload release artifacts
@@ -11932,7 +11984,8 @@ jobs:
                                  "ChezScheme/boot/pb"
                                  "HOMEBREW_NO_AUTO_UPDATE=1 brew install"
                                  "--create-release"
-                                 "git push origin HEAD:main"))))])
+                                 "origin \"HEAD:$branch\""
+                                 "if [ \"$KIND\" = rc ]; then branch=rc; push_flags=(--force); fi"))))])
       (unless (string-contains? content needle)
         (raise-user-error 'validate-release-ci-workflow! "~a"
                           f"generated release workflow is missing required content: {needle}")
@@ -12562,6 +12615,52 @@ end
     (check-false (string-contains? content "#{var}/cache/racket/compiled"))
     (check-false (string-contains? content "assert_match(/\\e\\["))
   ) ; end test-case full Formula template
+
+  ;; Preflight for tap CI: `brew test-bot --only-tap-syntax` runs `brew
+  ;; style`, whose cops change with Homebrew (7.0.21 added SingleUseMethod
+  ;; and SimpleInterpolation and failed the release-9.3.34 bottles). Runs
+  ;; only where brew is installed; set PACKAGE_RACKET_SKIP_BREW_STYLE to skip.
+  (test-case "publishing jobs must each be gated to refs/heads/main"
+    (define (workflow publish-if deploy-if)
+      (string-append
+       "jobs:\n  build:\n    runs-on: x\n"
+       "  publish:\n" publish-if "    needs: build\n"
+       "  deploy:\n" deploy-if "    needs: publish\n"))
+    (define gate "    if: github.ref == 'refs/heads/main'\n")
+    (check-not-exn
+     (lambda () (assert-jobs-gated-to-main! 'test (workflow gate gate) '("publish" "deploy"))))
+    ;; the gate on the other job does not cover this one
+    (check-exn #rx"job publish is not gated"
+               (lambda () (assert-jobs-gated-to-main! 'test (workflow "" gate) '("publish" "deploy"))))
+    (check-exn #rx"job deploy is not gated"
+               (lambda () (assert-jobs-gated-to-main! 'test (workflow gate "") '("publish" "deploy"))))
+    (check-exn #rx"has no job missing"
+               (lambda () (assert-jobs-gated-to-main! 'test (workflow gate gate) '("missing")))))
+
+  (test-case "full Formula template passes brew style"
+    (define brew (find-executable-path "brew"))
+    (when (and brew (not (getenv "PACKAGE_RACKET_SKIP_BREW_STYLE")))
+      (define dir (make-temporary-directory "package-racket-brew-style-~a"))
+      (dynamic-wind
+       void
+       (lambda ()
+         (define formula (build-path dir "Formula" "racket@9.rb"))
+         (make-directory* (build-path dir "Formula"))
+         (call-with-output-file formula
+           (lambda (o) (write-string (formula-content/full (test-cfg) test-sha256) o)))
+         (define out (open-output-string))
+         (define ok?
+           (parameterize ([current-output-port out]
+                          [current-error-port out]
+                          [current-directory dir])
+             (system* brew "style" "Formula/racket@9.rb")))
+         (check-true ok? (get-output-string out))
+         (check-true (string-contains? (get-output-string out) "no offenses detected")
+                     (get-output-string out)))
+       (lambda ()
+         (delete-directory/files dir)))
+    ) ; end when brew available
+  ) ; end test-case brew style
 
   (test-case "within-docs Formula template checks raco docs command"
     (define content (formula-content/full (test-cfg #:with-docs? #t) test-sha256))
