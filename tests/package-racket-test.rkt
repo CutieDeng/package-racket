@@ -1532,6 +1532,8 @@ actual output:
        (check-false (string-contains? workflow-content "build-windows-arm64"))
        ;; candidates build on the rc branch; publishing stays on main
        (check-contains workflow-content "    branches:\n      - main\n      - rc\n")
+       ;; a push that only touches release notes does not rebuild or re-upload
+       (check-contains workflow-content "    paths-ignore:\n      - 'release-notes/**'\n      - '.github/workflows/release-notes.yml'\n  workflow_dispatch:\n")
        (check-contains workflow-content "  publish-windows-portable:\n    needs: [build-windows-x86_64]\n    if: github.ref == 'refs/heads/main'\n")
        (check-contains workflow-content "publish-windows-portable:")
        (check-false (string-contains? workflow-content "windows-11-arm"))

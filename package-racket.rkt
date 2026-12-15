@@ -7407,6 +7407,11 @@ on:
     branches:
       - main
       - rc
+    # Release notes are published by the hand-maintained release-notes.yml;
+    # a push touching only them must not rebuild and re-upload the assets.
+    paths-ignore:
+      - 'release-notes/**'
+      - '.github/workflows/release-notes.yml'
   workflow_dispatch:
 
 permissions:
@@ -7497,6 +7502,7 @@ jobs:{build-jobs-yaml}{(windows-ci-publish-job-content config)}"
                                          "RegDeleteKeyIncludingSubkeys"
                                          "windows-portable-ok"
                                          "      - rc\n"
+                                         "    paths-ignore:\n      - 'release-notes/**'\n      - '.github/workflows/release-notes.yml'\n"
                                          "Install zig (builds librktcrypto into the Racket DLL)"
                                          "RKTCRYPTO_ZIG=$zig"
                                          "windows-tls-ok"

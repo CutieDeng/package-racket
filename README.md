@@ -724,7 +724,11 @@ architecture, Visual Studio build mode, `nmake` target, artifact prefix, release
 repository, release tag, and token secret. The current config writes README and
 `.github/workflows/build-windows-portable.yml` in
 `/Users/cutiedeng/Y2026/M06/D23/win-racket` and enables `publish-release`, so
-successful pushes upload the zip to the configured `win-racket` GitHub Release.
+successful pushes to `main` upload the zip to the configured `win-racket` GitHub
+Release. Pushes that change only `release-notes/**` or the hand-maintained
+`.github/workflows/release-notes.yml` do not start the build (`paths-ignore`),
+so editing release notes does not replace the published assets; to rebuild an
+unchanged tree, use `workflow_dispatch`.
 The configured target is the workflow repository itself, so the generated
 workflow uses the built-in `GITHUB_TOKEN` with `contents: write` instead of a
 cross-repository PAT.
