@@ -1383,7 +1383,7 @@ actual output:
     ) ; end with-temp-dir
   ) ; end test-case windows portable ci dry-run
 
-  (test-case "windows-portable-ci rejects an arm64 target: no librktcrypto build for it"
+  (test-case "windows-portable-ci builds an arm64 target with the aarch64 zig"
     (with-temp-dir
      (lambda (tmp)
        (define windows-repo-root (make-fake-windows-repo! tmp))
@@ -1403,16 +1403,24 @@ actual output:
          (lambda (o) (write-string with-arm64 o)))
        (define-values (exit-code out err)
          (run-package (list "--target" "windows-portable-ci"
-                            "--windows-ci-config" (path-arg ci-config-path)
-                            "--dry-run")))
-       (check-not-equal? exit-code 0)
-       (check-contains (combined-output out err)
-                       "windows target arm64: librktcrypto has no Windows build for it")
+                            "--windows-ci-config" (path-arg ci-config-path))))
+       (check-equal? exit-code 0 (combined-output out err))
+       (define workflow-content
+         (file->string (build-path windows-repo-root ".github" "workflows" "build-windows-portable.yml")))
+       ;; each job installs the zig build for its own architecture, with its own pin
+       (check-contains workflow-content "runs-on: windows-11-arm")
+       (check-contains workflow-content "zig-aarch64-windows-$ver.zip")
+       (check-contains workflow-content "$sha = \"4789895bdb1e312a2ea73b2a7c0a0cc8d2ab62ba6976e834a7c54cf443377c15\"")
+       (check-contains workflow-content "zig\\zig-aarch64-windows-$ver")
+       (check-contains workflow-content "zig-x86_64-windows-$ver.zip")
+       (check-contains workflow-content "$sha = \"b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e\"")
+       (check-false (string-contains? workflow-content "llvm-mingw"))
+       (check-false (string-contains? workflow-content "librktcrypto.dll"))
       ) ; end lambda temp dir
     ) ; end with-temp-dir
-  ) ; end test-case windows portable ci rejects arm64
+  ) ; end test-case windows portable ci arm64 target
 
-  (test-case "windows-portable-ci rejects a non-x86_64 msvc-arch"
+  (test-case "windows-portable-ci rejects an msvc-arch for another architecture"
     (with-temp-dir
      (lambda (tmp)
        (define windows-repo-root (make-fake-windows-repo! tmp))
@@ -1432,7 +1440,7 @@ actual output:
                             "--dry-run")))
        (check-not-equal? exit-code 0)
        (check-contains (combined-output out err)
-                       "windows target msvc-arch x64_arm64: librktcrypto is only built for x64 or x86_amd64")
+                       "windows target x86_64 msvc-arch x64_arm64: librktcrypto is only built for x64 or x86_amd64")
       ) ; end lambda temp dir
     ) ; end with-temp-dir
   ) ; end test-case windows portable ci rejects cross msvc-arch

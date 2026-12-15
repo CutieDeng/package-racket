@@ -6193,22 +6193,22 @@ jobs:
     (define arch
       (normalize-windows-ci-target-arch
        (config-required-string 'windows-ci-config target 'arch)))
-    (unless (string=? arch "x86_64")
-      (raise-user-error 'windows-ci-config "~a"
-                        f"windows target {arch}: librktcrypto has no Windows build for it (zig, x86_64 only); remove the target")
-    ) ; end unless x86_64 target
     (define runner
       (assert-windows-ci-runner
        (config-required-string 'windows-ci-config target 'runner)))
     (define msvc-arch
       (assert-windows-ci-msvc-arch
        (config-required-string 'windows-ci-config target 'msvc-arch)))
-    ;; Only these give an x86_64 (ta6nt) build, the one lib.zuo builds
-    ;; librktcrypto for; any other leaves it out without an error.
-    (unless (member msvc-arch '("x64" "x86_amd64") string=?)
+    ;; lib.zuo builds librktcrypto for the machine type of the Racket build
+    ;; (ta6nt or tarm64nt). The MSVC mode must produce that machine type on
+    ;; a runner of the same architecture; a mode for another architecture
+    ;; builds Racket without librktcrypto and reports no error.
+    (define allowed-msvc-archs (windows-ci-native-msvc-archs arch))
+    (define allowed-msvc-archs-text (string-join allowed-msvc-archs " or "))
+    (unless (member msvc-arch allowed-msvc-archs string=?)
       (raise-user-error 'windows-ci-config "~a"
-                        f"windows target msvc-arch {msvc-arch}: librktcrypto is only built for x64 or x86_amd64")
-    ) ; end unless x86_64 msvc-arch
+                        f"windows target {arch} msvc-arch {msvc-arch}: librktcrypto is only built for {allowed-msvc-archs-text}")
+    ) ; end unless native msvc-arch
     (define inno-arch
       (assert-windows-ci-inno-arch
        (config-optional-string 'windows-ci-config target 'inno-arch default-windows-ci-inno-arch)))
@@ -6557,12 +6557,31 @@ racket package-racket.rkt \\
 ;; is identical across arches; only the arch-varying values (job id, runner,
 ;; MSVC arch, artifact/zip/exe names, and Inno architecture) differ.
 ;; librktcrypto is built by the Racket build itself on Windows: lib.zuo's
-;; rktcrypto-windows-zig compiles it with `zig cc -target x86_64-windows-msvc`
-;; and links it into the Racket DLL. The pin matches racket's ci_win.yml.
-;; There is no Windows arm64 build of librktcrypto, so an arm64 target would
-;; ship without racket/crypto; windows-ci-normalize-target rejects it.
+;; rktcrypto-windows-zig compiles it with `zig cc -target <arch>-windows-msvc`
+;; and links it into the Racket DLL. Each job runs the zig build for its own
+;; architecture. The pins match racket's ci_win.yml.
 (define windows-ci-zig-version "0.17.1")
-(define windows-ci-zig-sha256 "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e")
+
+;; arch -> (zig archive arch . archive sha256)
+(define windows-ci-zig-archives
+  (hash "x86_64" (cons "x86_64" "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e")
+        "arm64" (cons "aarch64" "4789895bdb1e312a2ea73b2a7c0a0cc8d2ab62ba6976e834a7c54cf443377c15")))
+
+(define (windows-ci-zig-archive who arch)
+  (or (hash-ref windows-ci-zig-archives arch #f)
+      (raise-user-error who "~a"
+                        f"librktcrypto has no Windows build for arch {arch}; only x86_64 and arm64 are supported"))
+) ; end define windows-ci-zig-archive
+
+;; MSVC modes that build for `arch` on a runner of that architecture.
+(define (windows-ci-native-msvc-archs arch)
+  (cond
+    [(string=? arch "x86_64") '("x64" "x86_amd64")]
+    [(string=? arch "arm64") '("arm64")]
+    [else (raise-user-error 'windows-ci-config "~a"
+                            f"librktcrypto has no Windows build for arch {arch}; only x86_64 and arm64 are supported")]
+  ) ; end cond native msvc modes
+) ; end define windows-ci-native-msvc-archs
 
 (define (windows-ci-build-job c
                               #:job-id job-id
@@ -6580,10 +6599,9 @@ racket package-racket.rkt \\
                               #:jobs jobs
                               #:source-url source-url
                               #:source-sha source-sha)
-  (unless (string=? arch "x86_64")
-    (raise-user-error 'windows-ci-build-job "~a"
-                      f"librktcrypto has no Windows build for arch {arch}; only x86_64 is supported")
-  ) ; end unless x86_64
+  (define zig-archive (windows-ci-zig-archive 'windows-ci-build-job arch))
+  (define zig-arch (car zig-archive))
+  (define zig-sha256 (cdr zig-archive))
   f"
   {job-id}:
     name: build windows {arch}
@@ -6648,15 +6666,15 @@ racket package-racket.rkt \\
         shell: pwsh
         run: |
           $ver = \"{windows-ci-zig-version}\"
-          $sha = \"{windows-ci-zig-sha256}\"
+          $sha = \"{zig-sha256}\"
           $zip = Join-Path $env:RUNNER_TEMP \"zig.zip\"
-          Invoke-WebRequest -Uri \"https://ziglang.org/download/$ver/zig-x86_64-windows-$ver.zip\" -OutFile $zip
+          Invoke-WebRequest -Uri \"https://ziglang.org/download/$ver/zig-{zig-arch}-windows-$ver.zip\" -OutFile $zip
           $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
           if ($got -ne $sha) {{
             throw \"zig archive sha256 mismatch: expected $sha got $got\"
           }}
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP \"zig\")
-          $dir = Join-Path $env:RUNNER_TEMP \"zig\\zig-x86_64-windows-$ver\"
+          $dir = Join-Path $env:RUNNER_TEMP \"zig\\zig-{zig-arch}-windows-$ver\"
           $zig = Join-Path $dir \"zig.exe\"
           & $zig version
           if ($LASTEXITCODE -ne 0) {{
@@ -7481,6 +7499,8 @@ jobs:{build-jobs-yaml}{(windows-ci-publish-job-content config)}"
          (list f"runs-on: {(hash-ref t 'runner)}"
                f"MSVC_ARCH: {(yaml-single-quote (hash-ref t 'msvc-arch))}"
                (windows-ci-target-job-id t)
+               f"zig-{(car (windows-ci-zig-archive 'validate-windows-ci-workflow! arch))}-windows-$ver.zip"
+               f"$sha = \"{(cdr (windows-ci-zig-archive 'validate-windows-ci-workflow! arch))}\""
                (windows-ci-portable-zip-name c arch)
                (windows-ci-installer-exe-name c arch)))
        targets))
