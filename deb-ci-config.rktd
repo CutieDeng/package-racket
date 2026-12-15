@@ -1,5 +1,5 @@
-#hash((release-tag . "release-9.3.35")
-      (release-name . "Racket 9.3.35 DEB packages")
+#hash((release-tag . "release-9.3.36")
+      (release-name . "Racket 9.3.36 DEB packages")
       (artifact-prefix . "deb")
       (create-release . #t)
       (targets . (#hash((id . "debian12-amd64")

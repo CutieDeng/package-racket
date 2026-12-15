@@ -1,5 +1,5 @@
-#hash((release-tag . "release-9.3.35-r1")
-      (release-name . "Racket 9.3.35 RPM packages R1")
+#hash((release-tag . "release-9.3.36-r1")
+      (release-name . "Racket 9.3.36 RPM packages R1")
       (artifact-prefix . "rpm")
       (create-release . #t)
       ;; openEuler build/transaction jobs run in images with the
